@@ -104,6 +104,12 @@ class Engine:
         self.state.set(f"revenda-user:{oid}", desired)
         body = {
             "username": desired, "password": password,
+            # v29: painel exige status na criação (422 real
+            # 2026-12-14) — revenda nasce ativa, troca de senha
+            # forçada no primeiro acesso (regra do Willian).
+            "status": "ACTIVE",
+            "password_confirmation": password,
+            "force_password_change": True,
             "role": "Revenda Master" if credits > 50 else "Revenda",
             "credits": max(credits, MIN_CREATE_CREDITS) if credits
                        else POS_INITIAL_CREDITS,

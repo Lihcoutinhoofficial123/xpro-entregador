@@ -906,7 +906,85 @@ class SigmaClient:
         return None
 
     def create_reseller(self, body: dict) -> dict:
-        return self.call("POST", "/resellers", body)
+        """Cria revenda adaptando ao 422 do painel (v29).
+
+        Erro real no aparelho (2026-12-14 19:44, pré-pago novo):
+        POST /api/resellers -> 422 "É obrigatória a indicação de
+        um valor para o campo status" — a criação ia sem status
+        e sem adaptação, então nada era criado, nada entregue e
+        nenhum e-mail saía. Agora status/confirmação/forçar troca
+        vão desde o início e, se o painel exigir outro campo,
+        completa com valor conhecido e reenvia na mesma
+        tentativa (422 = nada criado, seguro reenviar), igual ao
+        reset provado na v11 e à criação de cliente. Campo sem
+        valor conhecido para e loga — nunca chuta.
+        """
+        payload = dict(body)
+        payload.setdefault("status", "ACTIVE")
+        if payload.get("password"):
+            payload.setdefault("password_confirmation",
+                               payload["password"])
+        payload.setdefault("force_password_change", True)
+        payload.setdefault("force_change_password", True)
+        payload.setdefault("must_change_password", True)
+
+        def fill(field: str):
+            known = {
+                "status": "ACTIVE",
+                "role": payload.get("role") or "Revenda",
+                "credits": payload.get("credits") or 10,
+                "name": payload.get("username") or "",
+                "email": payload.get("email") or "",
+                "whatsapp": payload.get("whatsapp") or "",
+                "telegram": "", "note": payload.get("note") or "",
+                "membership_active": payload.get(
+                    "membership_active") or "NO",
+                "disable_after_days_without_recharge": 0,
+                "password_confirmation": payload.get("password"),
+                "force_password_change": True,
+                "force_change_password": True,
+                "must_change_password": True,
+            }
+            return known.get(field)
+
+        last = None
+        for _round in range(8):
+            try:
+                return self.call("POST", "/resellers", payload)
+            except DeliveryError as exc:
+                last = exc
+                if exc.step in ("sessao-expirada", "api-rate",
+                                "cloudflare"):
+                    raise
+                if exc.status != 422 or not exc.errors:
+                    raise
+                added = False
+                for field in exc.errors:
+                    field = str(field).split(".")[0]
+                    if field == "credits" and isinstance(
+                            payload.get("credits"), (int, float)) \
+                            and payload["credits"] < 10:
+                        # Formulário exige mínimo 10: manda 10,
+                        # motor remove o excedente e confere saldo.
+                        payload["credits"] = 10
+                        added = True
+                        continue
+                    if field in payload:
+                        continue
+                    value = fill(field)
+                    if value is None:
+                        continue
+                    payload[field] = value
+                    added = True
+                self._diag(
+                    "Painel pediu campo(s) "
+                    + ", ".join(sorted(exc.errors))
+                    + " na criação da revenda"
+                    + (" — reenviando com os valores conhecidos"
+                       if added else " — sem valor conhecido, parei"))
+                if not added:
+                    raise
+        raise last
 
     def remove_credits(self, rid: Any, credits: int):
         return self.call("POST", f"/resellers/{rid}/credits/remove",

@@ -43,19 +43,33 @@ def valid_user(user: str) -> bool:
 
 
 def derive_user(order: dict, with_suffix: bool = False) -> str:
-    """Usuário da revenda derivado do e-mail do pedido.
+    """Usuário da revenda: o digitado na compra manda (v29).
 
-    'teste willian' (com espaço) nunca vai pro painel: o e-mail manda.
+    O campo da lojinha é "usuário do seu painel": token limpo
+    (sem espaço) vai pro painel como o cliente pediu. Curto
+    demais (<6, mínimo do Sigma — erro real 2026-12-14 com
+    'eu') completa com NÚMEROS até 6 (ex.: eu1234), dígitos
+    tirados do id do pedido pra retry cair no mesmo usuário
+    (anti-duplicado confere na lista antes de criar).
+    'teste willian' (com espaço) nunca vai pro painel: aí o
+    e-mail manda, como antes.
     """
-    email = str(order.get("email") or "").strip().lower()
-    local = email.split("@")[0] if "@" in email else ""
-    base = sanitize_user(local) or sanitize_user(
-        str(order.get("username") or order.get("name") or ""))
-    while len(base) < 6:
-        base += "xpro"
+    typed = str(order.get("username") or "").strip().lower()
+    clean = sanitize_user(typed)
+    if clean and clean == typed:
+        base = clean
+    else:
+        email = str(order.get("email") or "").strip().lower()
+        local = email.split("@")[0] if "@" in email else ""
+        base = sanitize_user(local) or clean or sanitize_user(
+            str(order.get("name") or ""))
+    if len(base) < 6:
+        digits = re.sub(r"\D", "", str(order.get("id") or ""))
+        digits = (digits + "123456")[:6 - len(base)]
+        base = base + digits
     base = base[:24].rstrip("-")
     while len(base) < 6:
-        base += "x"
+        base += "1"
     if not with_suffix:
         return base
     suffix = sanitize_user(str(order.get("id") or "")).replace("-", "")[:6]
