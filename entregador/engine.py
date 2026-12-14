@@ -17,11 +17,14 @@ import requests
 
 from .background import LONG_PAUSE, MAX_ATTEMPTS, attempt_wait
 from .errors import DeliveryError, HumanVerificationRequired
+from . import __version__
+from .app_rules import format_log_tail
 from .lojinha import Lojinha
 from .rules import (LIST_MONTHS, MIN_CREATE_CREDITS, PANEL, POS_VALUE,
                     PRE_CREDITS, POS_INITIAL_CREDITS, choose_package,
                     derive_user, format_customer_block, next_due_day3,
-                    norm, package_diag, package_score,
+                    block_is_complete, norm, package_diag,
+                    package_score,
                     packages_diag_lines, partner_apps_from,
                     row_connections, row_credits, row_id, row_name,
                     server_host, star_password, valid_user,
@@ -182,10 +185,10 @@ class Engine:
         # — reaproveita o cliente criado e caça o verbatim do
         # botão Copiar do painel, sem duplicar (ordem do Willian
         # 2026-12-14 18:48, print da caixa de sucesso).
-        resumido = ("APLICATIVOS PARCEIROS" in saved_full
-                    and not any(m in saved_full for m in
-                                ("Cód", "Código", "Ntdow", ".apk"))
-                    and "downloader" not in saved_full.lower())
+        # v28: resumido = não passa no gabarito completo
+        # (seções + códigos fixos de parceiro do botão Copiar).
+        resumido = bool(saved_full) and not block_is_complete(
+            saved_full)
         if saved and not saved_full.lstrip().startswith("{") \
                 and not resumido:
             return saved
@@ -470,6 +473,17 @@ class Engine:
                     "texto": "Vigiando a fila — entrega automática",
                     "at": int(time.time())})
                 self.log(f"✅ Entregue {product} de {name}")
+                # v28: log automático pós-entrega — o da v27
+                # nunca chegou ao coletor porque o envio era só
+                # manual pelo botão. Falha aqui nunca desfaz a
+                # entrega já conferida.
+                try:
+                    self.lojinha.send_log(
+                        __version__, f"Entregue {product}",
+                        format_log_tail(self.state.logs(500)))
+                    self.log("Log da entrega enviado pro coletor ✅")
+                except Exception as exc:
+                    self.log(f"Log automático não enviado: {exc}")
             except HumanVerificationRequired as exc:
                 self.log(f"Sigma falhou ({exc.step}): {exc}")
                 self.state.set_json(f"tentativas:{oid}", {

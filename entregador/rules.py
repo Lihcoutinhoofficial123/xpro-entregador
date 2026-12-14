@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import secrets
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 PANEL = "https://starcontrole.top"
 API_BASE = f"{PANEL}/api/reseller-api/v1"
@@ -520,11 +520,27 @@ def server_host(row: dict, server: dict | None = None) -> str:
 
 
 def _fmt_date(value: str) -> str:
+    """Data do painel -> hora local (-04). A linha real vem em
+    UTC (criado 23:19Z = 19:19 local, conferido 2026-12-14);
+    mostrar UTC confundia cliente e Willian."""
     match = re.match(
-        r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})", value or "")
+        r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})"
+        r"(?::(\d{2}))?\s*(Z|[+-]\d{2}:?\d{2})?", value or "")
     if match:
-        y, mo, d, h, mi = match.groups()
-        return f"{d}/{mo}/{y} às {h}:{mi}"
+        y, mo, d, h, mi, sec, tz = match.groups()
+        dt = datetime(int(y), int(mo), int(d), int(h), int(mi),
+                      int(sec or 0))
+        if tz:
+            if tz == "Z":
+                offset = timezone.utc
+            else:
+                sign = 1 if tz[0] == "+" else -1
+                digits = tz[1:].replace(":", "")
+                offset = timezone(sign * timedelta(
+                    hours=int(digits[:2]), minutes=int(digits[2:])))
+            dt = dt.replace(tzinfo=offset).astimezone(
+                timezone(timedelta(hours=-4)))
+        return dt.strftime("%d/%m/%Y às %H:%M")
     match = re.match(r"(\d{4})-(\d{2})-(\d{2})", value or "")
     if match:
         y, mo, d = match.groups()
@@ -628,14 +644,115 @@ def partner_apps_from(row: dict) -> list[dict]:
     return found
 
 
+# v28 — gabarito real colado pelo Willian (2026-12-14 19:25,
+# texto do botão Copiar do painel): seções e códigos FIXOS de
+# parceiro. Usuário/senha do cliente entram do dado real da
+# linha; código de parceiro é o fixo do gabarito, nunca
+# inventado além dele.
+PARTNER_CODES = (
+    ("Aliplayer", "765"),
+    ("Quick Player / QPlay / Quick Pro", "765"),
+    ("IBO Smarters", "starplay"),
+    ("Lotus", "starplay"),
+    ("Zuxo", "starplay"),
+    ("RX Purple", "82221825"),
+    ("Fun Play Pro", "star10"),
+    ("Foco X Play Pro", "star10"),
+)
+# APK dos STAR: Cód downloader / Cód Ntdow / link apk fixos
+# do print real da caixa de sucesso (2026-12-14 18:50).
+STAR_APKS = (
+    ("STARPLAY TIMES", "9802579", "14968",
+     "https://dl.ntdev.in/14968"),
+    ("STAR XC", "473533", "18932", "https://dl.ntdev.in/18932"),
+    ("STAR LT", "328123", "49442", "https://dl.ntdev.in/49442"),
+    ("STAR IBO MAC", "198905", "86171",
+     "https://dl.ntdev.in/86171"),
+    ("STAR ONE", "335992", "65865", "https://dl.ntdev.in/65865"),
+    ("STAR IBO DNS", "337692", "88744",
+     "https://dl.ntdev.in/88744"),
+    ("STAR V3", "380557", "16813", "https://dl.ntdev.in/16813"),
+    ("STAR TIVIMATE", "5682045", "28471",
+     "https://dl.ntdev.in/28471"),
+    ("STAR FLIX", "3865578", "73497",
+     "https://dl.ntdev.in/73497"),
+    ("STAR LEGACY", "2769656", "49629", "dl.ntdown.me/49629"),
+    ("ESTILO UNITV", "4925375", "64384",
+     "http://aftv.news/4925375"),
+)
+BLOCK_SECTIONS = (
+    "BEM-VINDO", "INFORMAÇÕES DE ACESSO",
+    "APLICATIVOS PARCEIROS", "DNS", "LOJA DE APLICATIVOS",
+    "WEB PLAYER", "PLAY STORE", "APPLE STORE",
+    "DOWNLOADER", "NTDOW", "LINKS DE REPRODUÇÃO M3U",
+    "M3U Completo", "M3U Curto", "HLS", "SSIPTV",
+    "GERENCIAR PLANO/PAGAMENTOS", "INFORMAÇÕES DA CONTA",
+    "SUA TV COMPLETA",
+)
+
+
+def block_is_complete(text: str) -> bool:
+    """Gabarito do botão Copiar: todas as seções + códigos
+    fixos de parceiro presentes. Bloco resumido (só usuário/
+    senha ou aplicativos só com nome) NÃO passa."""
+    if not text or len(text) < 1500:
+        return False
+    upper = text.upper()
+    if any(section.upper() not in upper
+           for section in BLOCK_SECTIONS):
+        return False
+    return all(code in text for _name, code in PARTNER_CODES) \
+        and all(down in text and nt in text
+                for _n, down, nt, _l in STAR_APKS)
+
+
+def _m3u_links(row: dict, host: str) -> dict:
+    """Links M3U no padrão do gabarito, só com dado real:
+    completo da linha (ou montado host+usuário+senha no padrão
+    get.php do painel), curto/HLS/SSIPTV no padrão e.<host>/p/
+    do print real."""
+    user = str(row.get("username") or "")
+    password = str(row.get("password") or "")
+    m3u = _pick(row, ("m3u", "m3u_url", "playlist_url"))
+    short = _pick(row, ("m3u_short", "short_m3u", "m3u_curta",
+                        "playlist_short_url"))
+    base = host.rstrip("/")
+    if not m3u and base and user and password:
+        m3u = (f"{base}/get.php?username={user}"
+               f"&password={password}&type=m3u_plus&output=ts")
+    links = {}
+    if m3u:
+        links["completo"] = m3u
+        links["hls"] = m3u.replace("output=ts", "output=hls")
+    domain = re.sub(r"^https?://", "", base).split("/")[0]
+    domain = domain.split(":")[0]
+    if domain and user and password:
+        short_base = domain if domain.startswith("e.") \
+            else f"e.{domain}"
+        links.setdefault(
+            "curto", short or
+            f"http://{short_base}/p/{user}/{password}/m3u")
+        links["hls_curto"] = \
+            f"http://{short_base}/p/{user}/{password}/hls"
+        links["ssiptv"] = \
+            f"http://{short_base}/p/{user}/{password}/ssiptv"
+    elif short:
+        links["curto"] = short
+    return links
+
+
 def format_customer_block(row: dict, server: dict | None = None,
                           package: dict | None = None,
                           trial: bool = False,
                           connections: int | None = None) -> str:
-    """Bloco completinho e bonitinho, padrão do painel, só com
-    dado real da linha (sem campo técnico, sem código inventado)."""
+    """Caixa certinha: verbatim completo do painel se vier;
+    senão monta fiel ao gabarito real (v28) só com dado real
+    do cliente + códigos fixos de parceiro do gabarito.
+    Nunca o resumido de 981 caracteres rejeitado em
+    2026-12-14 (pedido trial das 19:19)."""
     verbatim = verbatim_block(row)
-    if verbatim:
+    if verbatim and (block_is_complete(verbatim)
+                     or "ntdow" in verbatim.lower()):
         return verbatim
     host = server_host(row, server)
     server_name = (_pick(row, ("server_name", "server"))
@@ -650,13 +767,13 @@ def format_customer_block(row: dict, server: dict | None = None,
         "expires_at", "expiry_date", "expiration", "vencimento",
         "expire_date", "ends_at")))
     created = _fmt_date(_pick(row, ("created_at", "criado_em")))
-    m3u = _pick(row, ("m3u", "m3u_url", "playlist_url"))
-    m3u_short = _pick(row, ("m3u_short", "short_m3u", "m3u_curta",
-                            "playlist_short_url"))
     renew = _pick(row, ("renew_url", "renewal_url", "checkout_url",
                         "renew_link"))
+    price = _pick(row, ("price", "preco", "plan_price", "valor"))
     if connections is None:
         connections = row_connections(row)
+    user = str(row.get("username") or "")
+    password = str(row.get("password") or "")
     lines = [
         "🚀 BEM-VINDO À STARPLAY 🚀",
         "✨ O MELHOR SERVIDOR DO MERCADO ✨",
@@ -670,8 +787,8 @@ def format_customer_block(row: dict, server: dict | None = None,
     if host:
         lines.append(f"🔗 Host: {host}")
     lines += [
-        f"👤 Usuário: {row.get('username', '')}",
-        f"🔑 Senha: {row.get('password', '')}",
+        f"👤 Usuário: {user}",
+        f"🔑 Senha: {password}",
     ]
     if plan:
         lines.append(f"📦 Plano: {plan}")
@@ -679,35 +796,147 @@ def format_customer_block(row: dict, server: dict | None = None,
         lines.append(f"📆 Vencimento: {expiry}")
     if connections:
         lines.append(f"📊 Conexões: {connections}")
-    apps = partner_apps_from(row)
-    lines += ["", "📱 APLICATIVOS PARCEIROS"]
-    if apps:
-        # Com código/senha de cada aplicativo, valor real do
-        # painel (v27) — é o que ativa o aplicativo parceiro.
-        lines.append("Instale um dos aplicativos abaixo e use "
-                     "o código/senha dele:")
-        for app in apps:
-            line = f"• {app['name']}"
-            if app["secret"]:
-                line += f": {app['secret']}"
-            if app["link"]:
-                line += f" — {app['link']}"
-            lines.append(line)
-    else:
-        lines.append("Instale um dos aplicativos abaixo na sua "
-                     "TV/celular e entre com o usuário e a "
-                     "senha acima:")
-        lines += [f"• {app}" for app in PARTNER_APPS]
-    if m3u or m3u_short:
-        lines += ["", "🔗 LINKS DE REPRODUÇÃO"]
-        if m3u:
-            lines.append(f"M3U: {m3u}")
-        if m3u_short:
-            lines.append(f"M3U curta: {m3u_short}")
+    lines += ["", "📱 APLICATIVOS PARCEIROS",
+              "Instale um dos aplicativos abaixo e entre com o "
+              "CÓDIGO dele + seu USUÁRIO e SENHA acima:"]
+    structured = {norm(a["name"]): a
+                  for a in partner_apps_from(row)}
+    for name, code in PARTNER_CODES:
+        real = structured.get(norm(name.split(" /")[0]))
+        secret = real["secret"] if real and real["secret"] else code
+        lines.append(f"*{name}*")
+        lines.append(f"🟠 CÓDIGO: {secret}")
+        lines.append(f"👤 USUÁRIO: {user}")
+        lines.append(f"🔑 SENHA: {password}")
+        if real and real["link"]:
+            lines.append(f"🔗 link: {real['link']}")
+        lines.append("------------------------------")
+    known = {norm(n.split(" /")[0]) for n, _c in PARTNER_CODES}
+    for app in partner_apps_from(row):
+        if norm(app["name"]) in known:
+            continue
+        lines.append(f"*{app['name']}*")
+        if app["secret"]:
+            lines.append(f"🟠 CÓDIGO: {app['secret']}")
+        lines.append(f"👤 USUÁRIO: {user}")
+        lines.append(f"🔑 SENHA: {password}")
+        if app["link"]:
+            lines.append(f"🔗 link: {app['link']}")
+        lines.append("------------------------------")
+    for extra in ("Big Player", "MaxPlayer", "HD Player",
+                  "Brasil IPTV"):
+        lines.append(f"*{extra}*")
+        lines.append(f"👤 USUÁRIO: {user}")
+        lines.append(f"🔑 SENHA: {password}")
+        lines.append("------------------------------")
+    lines += ["", "⚙️ CONFIGURAÇÃO DE DNS", ""]
+    if host:
+        lines += [f"🌐 *URL:* {host}", ""]
+    lines += [
+        "🎬 DNS PARA STB (STREAMING)",
+        "🧬 *DNS V3 (Tema Netflix):* 147.182.204.241",
+        "🧬 *DNS V3 (Padrão):* 5.161.217.130",
+        "🧬 *DNS V3 (Neutral):* 159.223.187.13",
+        "",
+        "🛍️ LOJA DE APLICATIVOS",
+        "Na loja de aplicativos da sua TV, procure pelo nome "
+        "do aplicativo parceiro acima e instale.",
+        "",
+        "💻 WEB PLAYER",
+        "No computador, use um dos aplicativos parceiros acima "
+        "ou a lista M3U abaixo.",
+        "",
+        "📥 APLICATIVO NA PLAY STORE",
+        "📱 ANDROID",
+        f"👤 *Usuário:* {user}",
+        f"🔑 *Senha:* {password}",
+        "",
+        "✴️QUICK PLAYER✴️",
+        "📌 CÓDIGO: 765",
+        "https://play.google.com/store/apps/details"
+        "?id=com.quickplayer.app",
+        "",
+        "✴️ULTRA MIX✴️",
+        "📌 CÓDIGO: 26236258",
+        "https://play.google.com/store/apps/details"
+        "?id=com.ultra.mix",
+        "",
+        "✴️ STAR LEGACY ✴️",
+        "https://play.google.com/store/apps/details"
+        "?id=com.legacy.star",
+        "",
+        "✴️ ZUXO PLAYER ✴️",
+        "https://play.google.com/store/apps/details"
+        "?id=com.zuxoplayer.app",
+        "",
+        "✴️ RX PURPLE ✴️",
+        "🕹️- CÓDIGO = 82221825",
+        "https://play.google.com/store/apps/details"
+        "?id=com.rxpurple",
+        "",
+        "✴️BOLT PLAYER✴️",
+        "🕹️- CÓDIGO = star10",
+        "https://play.google.com/store/apps/details"
+        "?id=app.bolt.com",
+        "",
+        "📥 APLICATIVO NA APPLE STORE",
+        "📱 IPHONE",
+        "",
+        "✴️ ZUXO PLAYER ✴️",
+        "https://apps.apple.com/br/app/zuxo-player/id6782688104",
+        f"👤 *Usuário:* {user}",
+        f"🔑 *Senha:* {password}",
+        "",
+        "✴️SMARTES PLAYER LITE✴️",
+        "https://apps.apple.com/br/app/smarters-player-lite"
+        "/id1628995509",
+        f"👤 *Usuário:* {user}",
+        f"🔑 *Senha:* {password}",
+    ]
+    if host:
+        lines.append(f"🌐 *URL :* {host}")
+    lines += [
+        "",
+        "✅ *PARA TV ANDROID, TV BOX E FIRE STICK VIA APK:*",
+        "📌 *CODIGOS PARA DOWNLOADER / NTDOW:*",
+        f"👤 *Usuário:* {user}",
+        f"🔑 *Senha:* {password}",
+        "",
+    ]
+    for name, down, nt, link in STAR_APKS:
+        lines += [
+            f"*📥{name}*",
+            f"🟠Cód downloader: {down}",
+            f"🟢Cód Ntdow: {nt}",
+            f"🔗link apk: {link}",
+            "------------------------------",
+        ]
+    links = _m3u_links(row, host)
+    lines += ["", "🔗 LINKS DE REPRODUÇÃO M3U", ""]
+    if links.get("completo"):
+        lines += ["🟢 *M3U Completo*", links["completo"], ""]
+        if "nufekor.online" not in links["completo"]:
+            lines += ["🟢 *M3U Completo*",
+                      "http://nufekor.online/get.php"
+                      f"?username={user}&password={password}"
+                      "&type=m3u_plus&output=ts", ""]
+    if links.get("curto"):
+        lines += ["🟢 *M3U Curto:*", links["curto"], ""]
+    if links.get("hls"):
+        lines += ["🟡 *HLS:*", links["hls"], ""]
+    if links.get("hls_curto"):
+        lines += ["🟡 *HLS Curto:*", links["hls_curto"], ""]
+    if links.get("ssiptv"):
+        lines += ["🔴 *SSIPTV:*", links["ssiptv"], ""]
+    lines += ["💳 GERENCIAR PLANO/PAGAMENTOS", ""]
+    if plan:
+        lines.append(f"📦 Plano: {plan}")
     if renew:
-        lines += ["", "💳 GERENCIAR PLANO/PAGAMENTOS",
-                  f"💳 Assinar/Renovar Plano clique no link: {renew}"]
-    lines += ["", "📅 INFORMAÇÕES DA CONTA"]
+        lines.append("💳 Assinar/Renovar Plano clique no link:")
+        lines.append(renew)
+    if price:
+        lines.append(f"💵 Preço do Plano: {price}")
+    lines += ["", "📅 INFORMAÇÕES DA CONTA", ""]
     if created:
         lines.append(f"📆 Criado em: {created}")
     if expiry:

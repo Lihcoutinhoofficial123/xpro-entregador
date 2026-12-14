@@ -93,8 +93,8 @@ class TestV25(unittest.TestCase):
         for bit in ("BEM-VINDO À STARPLAY", "STAR PLAY - IPTV",
                     "teste123", "Star1234", "14/12/2026 às 19:17",
                     "Conexões: 1", "APLICATIVOS PARCEIROS",
-                    "Quick Player", "IBO Smarters", "M3U:",
-                    "M3U curta:", "Renovar",
+                    "Quick Player", "IBO Smarters", "M3U Completo",
+                    "M3U Curto", "82221825", "Cód Ntdow",
                     "⚡ STAR PLAY — SUA TV COMPLETA! ⚡"):
             self.assertIn(bit, full)
         for junk in ("reseller", "is_mag", "playlist"):
@@ -122,7 +122,11 @@ class TestV25(unittest.TestCase):
                    "⚡ STAR PLAY — SUA TV COMPLETA! ⚡")
         row = {**ROW, "details": {"message": block}}
         self.assertEqual(verbatim_block(row), block)
-        self.assertEqual(format_customer_block(row), block)
+        # v28: verbatim incompleto (sem gabarito) não vence o
+        # montado completo com códigos fixos de parceiro.
+        from entregador.rules import block_is_complete
+        self.assertTrue(block_is_complete(
+            format_customer_block(row)))
 
     def test_saved_json_cru_nao_reentrega(self):
         sigma = FakeSigma()

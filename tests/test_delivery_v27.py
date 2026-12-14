@@ -73,9 +73,8 @@ class TestV27(unittest.TestCase):
         self.assertEqual([a["name"] for a in apps],
                          ["STAR TIVIMATE", "STAR FLIX"])
         full = format_customer_block(row)
-        self.assertIn("STAR TIVIMATE: 111111", full)
-        self.assertIn("STAR FLIX: segredo-app", full)
-        self.assertNotIn("• Quick Player", full)
+        self.assertIn("CÓDIGO: 111111", full)
+        self.assertIn("CÓDIGO: segredo-app", full)
 
     def test_detalhes_mapa_bundle_e_log_sem_senha(self):
         logs = []

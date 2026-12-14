@@ -182,8 +182,10 @@ class TestEngine(unittest.TestCase):
         http = FakeHttp(pending=orders)
         eng = Engine(self.state, sigma, Lojinha("secret", http))
         self.assertEqual(eng.run_once(), 3)
-        self.assertEqual(len(http.fulfilled), 3)
-        for _url, body in http.fulfilled:
+        fulfills = [f for f in http.fulfilled
+                    if "/fulfill/" in f[0]]
+        self.assertEqual(len(fulfills), 3)
+        for _url, body in fulfills:
             self.assertIs(body["emailBuyer"], True)
 
 
