@@ -1,0 +1,1190 @@
+"""Parte 4 — cliente do painel Sigma.
+
+Login igual ao navegador: csrf-cookie -> X-XSRF-TOKEN -> POST JSON
+na rota descoberta no bundle público. Primeiro login pode pedir
+verificação humana (422): vira erro próprio, nunca "senha errada".
+
+v22: no aparelho, as chamadas saem de dentro da WebView logada
+(fetch na página — entregador/transport.py). O HTTP cru do
+Python tomou 403 "Just a moment..." (desafio Cloudflare) em
+todas as variantes mesmo com login novo (log v21); ele fica só
+como reserva quando a ponte WebView não existe.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from urllib.parse import unquote, urljoin, urlparse
+
+import requests
+
+from .errors import DeliveryError, HumanVerificationRequired
+from .rules import (PANEL, norm, packages_diag_lines, row_credits,
+                    row_id)
+from .session import Identity, _token_in
+from .transport import (TransportUnavailable, is_cloudflare_challenge,
+                        merge_response_cookies)
+
+# Só estas rotas podem dizer QUEM está logado. /api/dashboard pode
+# trazer e-mail do Master/contato — foi o "outra conta" falso da v7.
+_IDENTITY_ROUTES = ("/api/user", "/api/me", "/api/auth/me")
+_SESSION_ROUTES = ("/api/dashboard", "/api/reseller-api/v1/me/webhooks")
+
+
+@dataclass
+class SigmaClient:
+    email: str = ""
+    password: str = ""
+    token: str = ""
+    # v21: tudo que a SPA usa, capturado no painel — candidatos de
+    # token do storage e o User-Agent real da WebView. A chamada
+    # antiga levava só 1 token + UA inventado e cookies vazios
+    # (cookies=- no log): 403 em todas as rotas mesmo relogando.
+    tokens: list = field(default_factory=list)
+    user_agent: str = ""
+    auth_mode: str = ""
+    _auth_proved: bool = False
+    # v22: transporte WebView (fetch na página logada). Sem ele,
+    # HTTP cru — que a Cloudflare barra com "Just a moment...".
+    transport: Callable | None = None
+    session: requests.Session = field(default_factory=requests.Session)
+    logged_in: bool = False
+    on_session: Callable[[dict, str], None] | None = None
+    # Rota de sessão do painel (v11): base provada por leitura, mapa
+    # aprendido do bundle no aparelho e guardado pra reusar.
+    base: str = ""
+    on_diag: Callable[[str], None] | None = None
+    on_base: Callable[[str], None] | None = None
+    _routes: list = field(default_factory=list)
+    _diag_done: bool = False
+    _discovered: bool = False
+
+    # --- cookies ---
+    def export_cookies(self) -> dict:
+        try:
+            return {c.name: c.value for c in self.session.cookies}
+        except Exception:
+            return dict(self.session.cookies)
+
+    def import_cookies(self, cookies: dict) -> None:
+        # Domínio do PANEL, não fixo: cookie importado pra domínio
+        # errado simplesmente não viaja na chamada (réplica v21).
+        domain = urlparse(PANEL).hostname or "starcontrole.top"
+        for name, value in (cookies or {}).items():
+            try:
+                self.session.cookies.set(
+                    name, value, domain=domain, path="/")
+            except (TypeError, AttributeError):
+                self.session.cookies[name] = value
+
+    def _save(self) -> None:
+        if self.on_session:
+            self.on_session(self.export_cookies(), self.token)
+
+    @property
+    def transport_name(self) -> str:
+        return getattr(self.transport, "name", "webview") \
+            if self.transport else "http-cru"
+
+    def _http(self, method: str, url: str, body=None,
+              headers: dict | None = None, timeout: float = 30):
+        """Uma chamada ao painel, pelo transporte certo.
+
+        Desafio Cloudflare para na hora (step "cloudflare"): não é
+        sessão recusada e tentar outra variante/base só aperta a
+        proteção — foi assim que a v12 passava e a v21 não.
+        """
+        resp = None
+        if self.transport is not None:
+            try:
+                resp = self.transport(
+                    method, url, body, headers or self._headers(),
+                    self.export_cookies(), timeout=timeout)
+            except TransportUnavailable as exc:
+                # Ponte fora do ar (ex.: fora do Android): HTTP cru
+                # de reserva, com os cookies capturados inclusive
+                # o cf_clearance. Se ele tomar desafio, para abaixo.
+                self._diag(f"Ponte WebView indisponível ({exc}) — "
+                           "tentando HTTP cru com os cookies do login")
+                self.transport = None
+        if resp is None:
+            verb = method.upper()
+            fn = getattr(self.session, verb.lower(), None) \
+                if verb in ("GET", "POST") else None
+            if fn is not None:
+                kwargs = {"headers": headers or self._headers(),
+                          "timeout": timeout}
+                if verb == "POST":
+                    kwargs["json"] = body
+                resp = fn(url, **kwargs)
+            else:
+                resp = self.session.request(
+                    method, url, json=body,
+                    headers=headers or self._headers(),
+                    timeout=timeout)
+        cookie = getattr(resp, "cookie", "")
+        if cookie:
+            # XSRF fresco etc. entra no jar sem apagar HttpOnly.
+            self.import_cookies(merge_response_cookies(
+                self.export_cookies(), cookie))
+        if is_cloudflare_challenge(
+                resp.status_code, getattr(resp, "text", ""),
+                getattr(resp, "headers", None)):
+            raise DeliveryError(
+                "cloudflare",
+                "Cloudflare barrou a chamada ao painel "
+                f"({resp.status_code} Just a moment) — abrir o "
+                "painel no app e logar de novo; nada foi criado "
+                "nem duplicado",
+                status=resp.status_code)
+        return resp
+
+    def _auth_variants(self) -> list:
+        """Jeitos que a SPA pode estar autenticando, em ordem.
+
+        Sanctum SPA = cookie de sessão + X-XSRF-TOKEN; token no
+        storage = Bearer. Cookie velho + token novo pode recusar,
+        token velho + cookie novo também. Quem decide é a leitura
+        de prova (/resellers), variante por variante, sem escrever.
+        """
+        toks = []
+        for tok in [self.token, *self.tokens]:
+            if tok and tok not in toks:
+                toks.append(tok)
+        variants = []
+        if toks:
+            variants.append(("bearer+cookie", toks[0]))
+        variants.append(("cookie", ""))
+        variants.append(("cookie+xsrf", ""))  # prime csrf antes
+        for tok in toks:
+            variants.append(("bearer", tok))
+        for tok in toks[1:]:
+            variants.append(("bearer+cookie", tok))
+        seen, out = set(), []
+        for variant in variants:
+            if variant not in seen:
+                seen.add(variant)
+                out.append(variant)
+        return out
+
+    def _headers(self, auth=None) -> dict:
+        mode, tok = auth or (self.auth_mode or "bearer+cookie",
+                             self.token)
+        h = {"Accept": "application/json",
+             "Content-Type": "application/json",
+             "Origin": PANEL, "Referer": f"{PANEL}/",
+             "X-Requested-With": "XMLHttpRequest",
+             # UA real da WebView onde o login aconteceu; o
+             # inventado só como reserva (sessão/WAF podem ligar
+             # o login ao UA — trocar no meio vira 403).
+             "User-Agent": self.user_agent or
+             "Mozilla/5.0 (Linux; Android 14) "
+             "AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"}
+        if mode == "bearer":
+            # Cookie de sessão velho fora: só o token manda. Mas o
+            # cf_clearance fica: sem ele o HTTP cru cai direto no
+            # desafio da Cloudflare (v21/v22).
+            clearance = self.session.cookies.get("cf_clearance")
+            h["Cookie"] = f"cf_clearance={clearance}" \
+                if clearance else ""
+        else:
+            xsrf = self.session.cookies.get("XSRF-TOKEN")
+            if xsrf:
+                h["X-XSRF-TOKEN"] = unquote(xsrf)
+        if tok and mode != "cookie" and mode != "cookie+xsrf":
+            h["Authorization"] = f"Bearer {tok}"
+        return h
+
+    @staticmethod
+    def _message(resp) -> str:
+        try:
+            data = resp.json()
+        except Exception:
+            return re.sub(r"<[^>]+>", " ", resp.text or "")[:160].strip()
+        if isinstance(data, dict):
+            for key in ("message", "error", "detail"):
+                if data.get(key):
+                    return str(data[key])[:200]
+            errors = data.get("errors")
+            if isinstance(errors, dict) and errors:
+                return "; ".join(str(v) for v in errors.values())[:200]
+        return ""
+
+    def identity(self) -> Identity:
+        """Quem está logado — e-mail só de rota confiável."""
+        for route in _IDENTITY_ROUTES:
+            try:
+                resp = self._http("GET", f"{PANEL}{route}",
+                                        timeout=8)
+            except requests.RequestException:
+                continue
+            if resp.status_code != 200:
+                continue
+            email = None
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                for node in (data, data.get("data") or {},
+                             data.get("user") or {}):
+                    if isinstance(node, dict) and node.get("email"):
+                        email = str(node["email"]).strip().lower()
+                        break
+            return Identity(ok=True, email=email, trusted=True)
+        for route in _SESSION_ROUTES:
+            try:
+                resp = self._http("GET", f"{PANEL}{route}",
+                                        timeout=8)
+            except requests.RequestException:
+                continue
+            if resp.status_code == 200:
+                return Identity(ok=True, email=None, trusted=False)
+        return Identity()
+
+    def _prime_csrf(self, auth=None) -> bool:
+        """Fluxo Sanctum SPA: pega XSRF fresco com o cookie salvo."""
+        for path in ("/sanctum/csrf-cookie", "/api/sanctum/csrf-cookie"):
+            try:
+                resp = self._http(
+                    "GET", f"{PANEL}{path}",
+                    headers=self._headers(auth or ("cookie", "")),
+                    timeout=30)
+            except requests.RequestException:
+                continue
+            if resp.status_code < 400 and \
+                    self.session.cookies.get("XSRF-TOKEN"):
+                return True
+        return False
+
+    def _login_paths(self) -> list[str]:
+        paths: list[str] = []
+        try:
+            page = self._http("GET", f"{PANEL}/", timeout=30)
+            for src in re.findall(r"src=[^ >]+", page.text)[:10]:
+                src = src[4:].strip("\"'")
+                if ".js" not in src:
+                    continue
+                js = self._http("GET", urljoin(f"{PANEL}/", src),
+                                      timeout=30)
+                for found in re.findall(
+                        r"/[A-Za-z0-9_./-]*(?:auth/)?login[A-Za-z0-9_./-]*",
+                        js.text):
+                    if found not in paths and "logout" not in found:
+                        paths.append(found)
+        except requests.RequestException:
+            pass
+        for fallback in ("/api/auth/login", "/api/login", "/login",
+                         "/auth/login"):
+            if fallback not in paths:
+                paths.append(fallback)
+        return paths[:8]
+
+    def login(self) -> None:
+        if self.token or self.tokens or self.export_cookies():
+            # Sessão capturada da SPA: a leitura de prova decide a
+            # variante (bearer/cookie/xsrf). POST de senha aqui só
+            # traria verificação humana à toa.
+            self.logged_in = True
+            return
+        if self.export_cookies():
+            ident = self.identity()
+            if ident.ok and not ident.wrong_account(self.email):
+                self.logged_in = True
+                self._save()
+                return
+            if ident.wrong_account(self.email):
+                try:
+                    self.session.cookies.clear()
+                except Exception:
+                    pass
+        payload = {"email": self.email, "username": self.email,
+                   "password": self.password, "remember": True}
+        attempts = []
+        for path in self._login_paths():
+            self._prime_csrf()
+            resp = self._http("POST", f"{PANEL}{path}", payload,
+                                     timeout=30)
+            message = self._message(resp)
+            attempts.append(f"{path}={resp.status_code}")
+            if resp.status_code in (200, 201, 204):
+                try:
+                    token = _token_in(resp.json())
+                except Exception:
+                    token = ""
+                if token:
+                    self.token = token
+                if token or self.identity().ok:
+                    self.logged_in = True
+                    self._save()
+                    return
+                attempts.append("sessao-nao-provada")
+                continue
+            if resp.status_code == 422 and re.search(
+                    r"human verification|captcha|turnstile|verifica",
+                    message, re.I):
+                raise HumanVerificationRequired(
+                    "Painel pediu verificação humana no primeiro login — "
+                    "conclua na tela que abriu no app")
+            if resp.status_code == 429:
+                raise DeliveryError(
+                    "login", "Painel limitou tentativas — esperar 1 min")
+            if resp.status_code in (401, 422) and path.startswith("/api/"):
+                raise DeliveryError(
+                    "login", f"Login recusado ({resp.status_code})"
+                    + (f": {message}" if message
+                       else " — confira e-mail/senha"))
+        raise DeliveryError(
+            "login", "Não consegui logar (" + ", ".join(attempts) + ")")
+
+    # --- rota de sessão do painel (sem API paga) ---
+    # A Reseller API (/api/reseller-api/v1) exige token pago: com o
+    # token da sessão do painel ela responde 401 (provado v10).
+    # A SPA do painel chama as rotas internas dela com esse mesmo
+    # token. Descobrimos essas rotas no bundle, no aparelho (IP
+    # residencial), provamos a base com LEITURA validada e só então
+    # escrevemos. Base provada fica guardada (mapa) pra reusar.
+    _CANDIDATE_BASES = ("/api", "/api/v1", "/api/panel", "/api/admin",
+                        "/api/reseller", "")
+    # v23: "plan"/"bouquet"/"combo"/"pacote" entram — o mapa real
+    # (log v22) não tinha packages/package/plans e a leitura caía
+    # no HTML da SPA. Casamento é por SEGMENTO do caminho: por
+    # substring, MutationObserver/ResizeObserver viravam rota
+    # ("server" dentro de Observer) e poluíam o mapa.
+    _KEYWORDS = ("reseller", "resellers", "subreseller",
+                 "subresellers", "customer", "customers",
+                 "cliente", "clientes", "package", "packages",
+                 "pacote", "pacotes", "plan", "plans", "plano",
+                 "planos", "bouquet", "bouquets", "combo",
+                 "combos", "product", "products", "server",
+                 "servers", "servidor", "servidores", "credit",
+                 "credits", "dashboard", "trial")
+    # Rota de prova: /resellers é a ÚNICA leitura provada no
+    # aparelho (v12, base /api). /servers responde 403 em todas as
+    # bases (v17, trial travado) — provar a base por ele condenava
+    # lista/teste mesmo com a sessão boa. Base sempre se prova por
+    # aqui primeiro e fica guardada pra reusar.
+    _PROBE_PATH = "/resellers"
+    # Nomes alternativos de leitura (só GET, formato validado):
+    # se o recurso principal der 403/404 na base provada, tenta o
+    # nome que o painel usa de verdade, sem escrever no escuro.
+    _ALIASES = {"servers": ("servers", "server", "servidores"),
+                "packages": ("packages", "package", "plans", "plan",
+                             "bouquets", "bouquet", "combos",
+                             "pacotes", "planos", "products"),
+                # Mapa real v23 traz /Trial: leitura reserva do
+                # teste rápido quando nenhum pacote forte abre.
+                "trial": ("trial", "trials", "quick-test",
+                          "teste-rapido", "testes"),
+                "customers": ("customers", "customer", "clientes")}
+
+    def _diag(self, msg: str) -> None:
+        if self.on_diag:
+            self.on_diag(msg)
+
+    @staticmethod
+    def extract_routes(js_text: str) -> list[str]:
+        """Rotas internas citadas no bundle da SPA (só caminhos).
+
+        Aceita com e sem barra inicial e com/sem prefixo api/:
+        SPA com axios baseURL cita só "customers/${id}".
+        """
+        found: list[str] = []
+        for raw in re.findall(
+                r"""["'`](/?(?:api/)?[A-Za-z0-9_./${}-]{2,80})["'`]""",
+                js_text or ""):
+            route = re.sub(r"\$\{[^}]*\}", "{id}", raw).rstrip("/")
+            if not route.startswith("/"):
+                route = "/" + route
+            low = route.lower()
+            if "reseller-api" in low or "logout" in low:
+                continue
+            segments = {seg.strip("{}") for seg in low.split("/")
+                        if seg}
+            if segments & set(SigmaClient._KEYWORDS) \
+                    and route not in found:
+                found.append(route)
+        return found[:160]
+
+    def discover_routes(self) -> list[str]:
+        # Mapa vazio também é resultado: sem cache, cada leitura
+        # rebaixava o bundle inteiro (martelar o painel à toa).
+        if self._discovered:
+            return self._routes
+        self._discovered = True
+        routes: list[str] = []
+        try:
+            page = self._http("GET", f"{PANEL}/", timeout=30)
+            queue: list[str] = []
+            for attr in re.findall(r"(?:src|href)=[^ >]+",
+                                   page.text or ""):
+                src = attr.split("=", 1)[1].strip("\"'")
+                if ".js" in src and src not in queue:
+                    queue.append(src)
+            seen: set[str] = set()
+            while queue and len(seen) < 24:
+                src = queue.pop(0)
+                url = urljoin(f"{PANEL}/", src)
+                if url in seen:
+                    continue
+                seen.add(url)
+                js = self._http("GET", url, timeout=30)
+                text = js.text or ""
+                for route in self.extract_routes(text):
+                    if route not in routes:
+                        routes.append(route)
+                # Chunks preguiçosos citados no bundle principal.
+                for chunk in re.findall(
+                        r"""["'`]([^"'`]*assets/[^"'`]*\.js)["'`]""",
+                        text):
+                    if chunk not in queue:
+                        queue.append(chunk)
+        except requests.RequestException:
+            pass
+        self._routes = routes
+        if not self._diag_done:
+            self._diag_done = True
+            if routes:
+                self._diag("Mapa do painel (rotas da sessão): "
+                           + ", ".join(routes[:60]))
+            else:
+                self._diag("Mapa do painel vazio (bundle não lido) — "
+                           "provando pela rota conhecida /resellers")
+        return routes
+
+    def _bases(self, path: str, discover: bool = True) -> list[str]:
+        """Bases candidatas: salva, mapa do bundle, chute depois.
+
+        discover=False na prova de auth: baixar o bundle inteiro
+        antes de provar a sessão era chamada pesada à toa (e, no
+        HTTP cru, mais uma pra Cloudflare barrar). A base /api já
+        é provada no aparelho desde a v12.
+        """
+        bases: list[str] = []
+        if self.base:
+            bases.append(self.base)
+        if discover:
+            resource = "/" + path.strip("/").split("/")[0]
+            for route in self.discover_routes():
+                if resource in route:
+                    base = route.split(resource)[0]
+                    if base not in bases:
+                        bases.append(base)
+        for base in self._CANDIDATE_BASES:
+            if base not in bases:
+                bases.append(base)
+        return bases
+
+    @staticmethod
+    def _rows(data, key: str) -> list | None:
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for k in ("data", key, "items", "results"):
+                if isinstance(data.get(k), list):
+                    return data[k]
+                node = data.get(k)
+                if isinstance(node, dict) and isinstance(
+                        node.get("data"), list):
+                    return node["data"]
+        return None
+
+    def _shape_ok(self, path: str, data, allow_empty=False) -> bool:
+        rows = self._rows(data, path.strip("/").split("/")[0])
+        if rows is None:
+            return False
+        if not rows:
+            # Vazia só prova em rota do mapa do bundle ou base já
+            # provada: rota chutada devolvendo [] criaria duplicado.
+            return allow_empty
+        first = rows[0]
+        if not isinstance(first, dict):
+            return False
+        keys = {str(k).lower() for k in first}
+        return bool(keys & {"username", "name", "title", "label",
+                            "credits", "balance", "id", "email",
+                            "server", "package", "plan_id",
+                            "package_id"})
+
+    def _request(self, method: str, url: str, body=None, auth=None):
+        return self._http(method, url, body,
+                          headers=self._headers(auth), timeout=30)
+
+    @staticmethod
+    def _body_summary(resp) -> str:
+        """Status + tipo + começo do corpo, sem segredo: é o que
+        distingue HTML da SPA (rota inexistente) de recusa real."""
+        headers = getattr(resp, "headers", None) or {}
+        ctype = ""
+        try:
+            ctype = str(headers.get("Content-Type") or
+                        headers.get("content-type") or "")
+        except Exception:
+            pass
+        snippet = re.sub(r"\s+", " ",
+                         re.sub(r"<[^>]+>", " ",
+                                resp.text or "")).strip()[:80]
+        return (f"{resp.status_code} {ctype.split(';')[0]}"
+                + (f" {snippet!r}" if snippet else ""))
+
+    @staticmethod
+    def _parse(resp, method: str, path: str):
+        try:
+            return resp.json()
+        except ValueError:
+            if not resp.text:
+                return {}
+            raise DeliveryError(
+                "api-json",
+                f"Painel {method} {path} sem JSON "
+                f"({SigmaClient._body_summary(resp)}) — "
+                "NÃO entreguei")
+
+    def call(self, method: str, path: str, body: dict | None = None):
+        if not self.logged_in:
+            self.login()
+        resource = "/" + path.strip("/").split("/")[0]
+        # Autenticação se prova ANTES de qualquer escrita, só com
+        # leitura em /resellers (provada no aparelho v12), variante
+        # por variante. Nunca pelo recurso do pedido: /servers dá
+        # 403 com a sessão boa e travava o trial inteiro (v17).
+        if resource == self._PROBE_PATH and method == "GET" \
+                and not self._auth_proved:
+            return self._probe_auth(path)
+        if not self._auth_proved:
+            self.call("GET", self._PROBE_PATH)
+        return self._call_auth(method, path, body)
+
+    def _probe_auth(self, path: str):
+        """403-sem-cookie -> 200-com-cookie se resolve aqui.
+
+        Cada variante é só GET de prova; escrita nenhuma acontece
+        até uma variante abrir a leitura com formato validado.
+        Bases conhecidas primeiro; mapa do bundle só se elas
+        falharem — sem baixar o bundle à toa nem martelar.
+        Desafio Cloudflare (step cloudflare) para tudo na hora.
+        """
+        assert path == self._PROBE_PATH  # prova é só leitura
+        last = None
+        tried = []
+        phases = [self._bases(path, discover=False)]
+        for phase, phase_bases in enumerate(phases):
+            for index, auth in enumerate(self._auth_variants()):
+                mode, tok = auth
+                if mode == "cookie+xsrf":
+                    self._prime_csrf()
+                if index or phase:
+                    bases = []
+                    for base in (self.base, "/api", *phase_bases):
+                        if base and base not in bases \
+                                and len(bases) < 3:
+                            bases.append(base)
+                else:
+                    bases = phase_bases
+                try:
+                    data = self._call_auth(
+                        "GET", path, None, auth=auth, bases=bases)
+                except DeliveryError as exc:
+                    if exc.step not in ("api-auth",
+                                        "sessao-expirada"):
+                        raise
+                    last = exc
+                    if mode not in tried:
+                        tried.append(mode)
+                    continue
+                self.auth_mode = mode
+                if tok:
+                    self.token = tok
+                self._auth_proved = True
+                cookie_names = ",".join(
+                    sorted(self.export_cookies())) or "-"
+                self._diag(
+                    f"Autenticação provada: modo {mode} "
+                    f"via {self.transport_name} "
+                    f"(cookies: {cookie_names}; token: "
+                    f"{'sim len=' + str(len(tok)) if tok else 'nao'}; "
+                    f"UA: {'real' if self.user_agent else 'reserva'})")
+                self._save()
+                return data
+            if phase == 0 and not self._discovered:
+                # Bases conhecidas não abriram: agora sim o mapa
+                # do bundle. Base do mapa prova até lista vazia
+                # (rota real da SPA), mesmo já sendo candidata.
+                routes = self.discover_routes()
+                map_bases = []
+                for base in self._bases(path, discover=False):
+                    if any(r == base + path for r in routes) \
+                            and base not in map_bases:
+                        map_bases.append(base)
+                if map_bases:
+                    phases.append(map_bases)
+        self._diag("Variantes de autenticação tentadas: "
+                   + ", ".join(tried))
+        raise last or DeliveryError(
+            "api-auth", "Nenhuma variante de sessão abriu /resellers")
+
+    def _call_auth(self, method: str, path: str,
+                   body: dict | None = None, auth=None, bases=None):
+        resource = "/" + path.strip("/").split("/")[0]
+        attempts = []
+        if bases is None:
+            # v23: base já provada é a ÚNICA. Vagar pelas outras
+            # bases fazia a última ("") devolver o HTML da SPA
+            # 200 e mascarar o status real de /api/packages —
+            # além de martelar 6 chamadas por nome tentado.
+            bases = [self.base] if self.base and self._auth_proved \
+                else self._bases(path)
+        for base in bases:
+            url = f"{PANEL}{base}{path}"
+            try:
+                resp = self._request(method, url, body, auth=auth)
+            except requests.RequestException as exc:
+                attempts.append(f"{base or '/'}{path}=rede")
+                if base == self.base and self.base:
+                    raise
+                continue
+            attempt = f"{base or '/'}{path}={resp.status_code}"
+            if resp.status_code in (401, 403):
+                # Motivo do painel no log (sem segredo): distingue
+                # "Unauthenticated" de permissão/WAF no próximo 403.
+                message = self._message(resp)
+                if message:
+                    attempt += f"({message[:60]})"
+            attempts.append(attempt)
+            if resp.status_code == 429:
+                raise DeliveryError("api-rate",
+                                    "Limite do painel — tentar depois")
+            if resp.status_code >= 400:
+                # Leitura de recurso sem permissão/nome errado na
+                # base provada (ex.: /servers 403) NÃO é sessão
+                # expirada: segue tentando as outras bases/nomes.
+                if method == "GET" and resp.status_code in (403, 404) \
+                        and resource != self._PROBE_PATH:
+                    continue
+                # Base provada errou de verdade: não mascarar trocando
+                # de base no meio de uma escrita. Na PROVA de auth
+                # (GET /resellers) segue pras outras bases/variantes:
+                # base salva pode ter envelhecido junto com a sessão.
+                probing = auth is not None and method == "GET" \
+                    and resource == self._PROBE_PATH
+                if base == self.base and self.base and not probing:
+                    if resp.status_code in (401, 403):
+                        self.logged_in = False
+                        raise DeliveryError(
+                            "sessao-expirada",
+                            f"Sessão do painel recusada "
+                            f"({resp.status_code}) — logar de novo no app")
+                    field_errors = {}
+                    try:
+                        data_err = resp.json()
+                        if isinstance(data_err, dict) and isinstance(
+                                data_err.get("errors"), dict):
+                            field_errors = data_err["errors"]
+                    except Exception:
+                        pass
+                    raise DeliveryError(
+                        "api", f"Painel {method} {base}{path} -> "
+                               f"{resp.status_code}: {resp.text[:300]}",
+                        status=resp.status_code, errors=field_errors)
+                continue
+            try:
+                data = self._parse(resp, method, path)
+            except DeliveryError:
+                if method != "GET":
+                    raise
+                # Leitura sem JSON = nome de rota errado (HTML da
+                # SPA) ou recusa disfarçada: registra status/corpo
+                # e segue pro próximo nome, sem abortar a entrega.
+                attempts[-1] += \
+                    f"(sem-json {self._body_summary(resp)})"
+                continue
+            # Rota do mapa tem que casar EXATO com base+path:
+            # /api/panel/resellers não prova a base /api (lista
+            # vazia chutada provando era o risco da v11).
+            from_map = any(
+                r == base + path or r.startswith(base + path + "/")
+                for r in self._routes)
+            if method == "GET" and not self._shape_ok(
+                    path, data, allow_empty=from_map or base == self.base):
+                attempts[-1] += "(formato)"
+                continue
+            if base != self.base:
+                self.base = base
+                if self.on_base:
+                    self.on_base(base)
+                self._diag(f"Rota de sessão provada: {base or '/'} "
+                           f"(leitura {path} OK)")
+            return data
+        self._diag("Rotas de sessão tentadas: " + ", ".join(attempts))
+        raise DeliveryError(
+            "api-auth",
+            "Sessão do painel não abriu as rotas internas ("
+            + ", ".join(attempts[:8]) + ") — logar de novo no app; "
+            "nada foi criado nem duplicado")
+
+    # --- operações ---
+    def _list(self, path: str, key: str) -> list[dict]:
+        return self._rows(self.call("GET", path), key) or []
+
+    def _list_any(self, resource: str,
+                  allow_empty: bool = False) -> list[dict]:
+        """Lista por qualquer nome que o painel use de verdade.
+
+        Ordem: rota do mapa do bundle (qualquer sinônimo do
+        recurso), nome principal, aliases. Só leitura com formato
+        validado na base provada; escrita continua só nela. Lista
+        vazia de servidores/pacotes não prova nada (painel tem
+        servidor e pacote): segue pro próximo nome. Se nenhum
+        abrir, erro com todas as tentativas — nada duplicado.
+        """
+        synonyms = set(self._ALIASES.get(resource, (resource,)))
+        candidates: list[str] = []
+        for route in self.discover_routes():
+            clean = route.replace("{id}", "").rstrip("/")
+            last_seg = clean.rsplit("/", 1)[-1].lower()
+            if last_seg in synonyms \
+                    and "reseller-api" not in clean:
+                # Rota do mapa já traz a base; tira a base provada
+                # pra call() remontar sem duplicar prefixo.
+                path = clean
+                if self.base and path.startswith(self.base + "/"):
+                    path = path[len(self.base):]
+                elif path.startswith("/api/") and self.base == "/api":
+                    path = path[4:]
+                if path not in candidates:
+                    candidates.append(path)
+        for alias in self._ALIASES.get(resource, (resource,)):
+            if "/" + alias not in candidates:
+                candidates.append("/" + alias)
+        last = None
+        for path in candidates:
+            try:
+                rows = self._list(path, resource)
+            except DeliveryError as exc:
+                last = exc
+                if exc.step in ("sessao-expirada", "api-rate"):
+                    raise
+                continue
+            if not rows and not allow_empty:
+                self._diag(f"Rota {self.base}{path} devolveu lista "
+                           f"vazia de {resource} — tentando o "
+                           "próximo nome")
+                continue
+            if path != "/" + resource:
+                self._diag(f"Rota reserva de {resource} entregou a "
+                           f"leitura: {self.base}{path} "
+                           "(principal recusou)")
+            return rows
+        raise last or DeliveryError(
+            "api-auth", f"Nenhuma rota de {resource} abriu")
+
+    def reset_reseller_password(self, row_or_id, password: str,
+                                defaults: dict | None = None):
+        """Revenda existente sem senha salva: redefine e entrega.
+
+        Provado no aparelho (v11): PATCH /api/resellers/{id} valida o
+        formulário inteiro e responde 422 "username field is
+        required" se só mandar a senha. Então manda username +
+        confirmação da senha desde o início e, se o painel pedir
+        outro campo (role, credits, email...), completa com o valor
+        JÁ EXISTENTE da revenda e reenvia na mesma tentativa — sem
+        descobrir campo a campo a cada APK novo. Créditos só entram
+        se o painel exigir; se exigir mínimo 10, manda 10 e o motor
+        ajusta o saldo pro pacote logo depois, conferindo na lista.
+        """
+        row = row_or_id if isinstance(row_or_id, dict) else {}
+        rid = row_id(row) if row else row_or_id
+        defaults = defaults or {}
+        username = str(row.get("username")
+                       or defaults.get("username") or "")
+        if not username:
+            raise DeliveryError(
+                "revenda-dados",
+                "Revenda existente sem username — NÃO entreguei")
+        payload = {
+            "username": username,
+            "password": password,
+            "password_confirmation": password,
+            "force_password_change": True,
+            "force_change_password": True,
+            "must_change_password": True,
+        }
+
+        def fill(field: str):
+            """Valor existente pro campo que o painel exigiu."""
+            if row.get(field) not in (None, ""):
+                return row[field]
+            if defaults.get(field) not in (None, ""):
+                return defaults[field]
+            known = {
+                "role": row.get("role_label") or "Revenda",
+                "credits": row_credits(row) if row_credits(row)
+                           is not None else 0,
+                "name": username,
+                "status": "ACTIVE",
+                "whatsapp": "", "telegram": "", "note": "",
+                "membership_active": "NO",
+                "disable_after_days_without_recharge": 0,
+                "password_confirmation": password,
+            }
+            return known.get(field)
+
+        last = None
+        for method in ("PATCH", "PUT"):
+            body = dict(payload)
+            for _round in range(8):
+                try:
+                    return self.call(method, f"/resellers/{rid}", body)
+                except DeliveryError as exc:
+                    last = exc
+                    if exc.step in ("sessao-expirada", "api-rate"):
+                        raise
+                    if exc.status in (404, 405):
+                        break  # método errado: tenta o próximo
+                    if exc.status != 422 or not exc.errors:
+                        break
+                    added = False
+                    for field in exc.errors:
+                        field = str(field).split(".")[0]
+                        if field == "credits" and \
+                                isinstance(body.get("credits"), (int, float)) \
+                                and body["credits"] < 10:
+                            # Formulário exige mínimo 10: manda 10,
+                            # motor remove o excedente e confere saldo.
+                            body["credits"] = 10
+                            added = True
+                            continue
+                        if field in body:
+                            continue
+                        value = fill(field)
+                        if value is None:
+                            continue
+                        body[field] = value
+                        added = True
+                    if not added:
+                        break
+                    self._diag(
+                        "Painel pediu campo(s) "
+                        + ", ".join(sorted(exc.errors))
+                        + f" no {method} da revenda — reenviando com "
+                          "os valores existentes")
+            # 422 sem campo novo pra completar: PUT repetiria o erro.
+            if last is not None and last.status == 422:
+                break
+        raise last
+
+    def list_resellers(self) -> list[dict]:
+        return self._list("/resellers", "resellers")
+
+    def find_reseller(self, username: str) -> dict | None:
+        for row in self.list_resellers():
+            if norm(str(row.get("username") or "")) == norm(username):
+                return row
+        return None
+
+    def create_reseller(self, body: dict) -> dict:
+        return self.call("POST", "/resellers", body)
+
+    def remove_credits(self, rid: Any, credits: int):
+        return self.call("POST", f"/resellers/{rid}/credits/remove",
+                         {"credits": credits})
+
+    def add_credits(self, rid: Any, credits: int):
+        return self.call("POST", f"/resellers/{rid}/credits/add",
+                         {"credits": credits})
+
+    @staticmethod
+    def _nested_rows(server: dict, key: str) -> list[dict]:
+        """Aninhado em formato variado: lista, {data:[...]} ou
+        mapa id->linha. Só linhas dict entram."""
+        node = server.get(key)
+        if isinstance(node, dict):
+            for inner in ("data", "items", "results", key):
+                if isinstance(node.get(inner), list):
+                    node = node[inner]
+                    break
+            else:
+                node = list(node.values())
+        if isinstance(node, list):
+            return [r for r in node if isinstance(r, dict)]
+        return []
+
+    def list_packages(self, server: dict | None = None,
+                      require=None) -> list[dict]:
+        """Pacotes: rota própria, aninhados no servidor, com
+        server_id e rota /Trial do mapa — só leitura validada.
+
+        v23 no aparelho: rotas recusaram e os pacotes vieram
+        aninhados no servidor (65), mas nenhum casou com a regra
+        de nome antiga. v24 loga nome/duração/tipo dos aninhados
+        e UNE as fontes quando nenhuma traz o pacote forte
+        (require): reserva fraca de uma fonte não se perde porque
+        outra fonte abriu sem o pacote pedido."""
+        last = None
+        collected: list[dict] = []
+
+        def merge(rows):
+            seen = {str(row_id(r)) for r in collected
+                    if row_id(r) is not None}
+            for row in rows or []:
+                if isinstance(row, dict) and (
+                        row_id(row) is None
+                        or str(row_id(row)) not in seen):
+                    collected.append(row)
+                    if row_id(row) is not None:
+                        seen.add(str(row_id(row)))
+
+        def strong(rows) -> bool:
+            return require is None or any(require(r) for r in rows)
+
+        try:
+            rows = self._list_any("packages")
+            if strong(rows):
+                return rows
+            merge(rows)
+            self._diag("Rota de pacotes abriu mas sem o pacote "
+                       "forte — tentando aninhados/server_id/trial")
+            last = DeliveryError(
+                "lista", "Pacote com duração casada não achei")
+        except DeliveryError as exc:
+            if exc.step in ("sessao-expirada", "api-rate",
+                            "cloudflare"):
+                raise
+            last = exc
+        if isinstance(server, dict):
+            for key in ("packages", "plans", "bouquets", "combos",
+                        "products", "pacotes", "planos", "trial",
+                        "trials"):
+                rows = self._nested_rows(server, key)
+                if rows:
+                    self._diag(f"Pacotes vieram aninhados no "
+                               f"servidor ({key}: {len(rows)})")
+                    for line in packages_diag_lines(
+                            rows, "Pacotes aninhados"):
+                        self._diag(line)
+                    if strong(rows):
+                        return rows
+                    merge(rows)
+                    break
+            sid = row_id(server)
+            if sid is not None and (not collected
+                                    or not strong(collected)):
+                for alias in ("packages", "plans", "bouquets"):
+                    try:
+                        rows = self._list(
+                            f"/{alias}?server_id={sid}", "packages")
+                    except DeliveryError as exc:
+                        if exc.step in ("sessao-expirada",
+                                        "api-rate", "cloudflare"):
+                            raise
+                        last = exc
+                        continue
+                    if rows:
+                        self._diag(
+                            f"Rota reserva de packages entregou a "
+                            f"leitura: {self.base}/{alias}"
+                            f"?server_id={sid}")
+                        if strong(rows):
+                            return rows
+                        merge(rows)
+                        break
+        if not collected or not strong(collected):
+            # Última reserva de leitura: /Trial do mapa real v23.
+            try:
+                rows = self._list_any("trial")
+                if rows:
+                    self._diag("Rota reserva de trial entregou a "
+                               f"leitura ({len(rows)} pacote(s))")
+                    merge(rows)
+            except DeliveryError as exc:
+                if exc.step in ("sessao-expirada", "api-rate",
+                                "cloudflare"):
+                    raise
+                last = last or exc
+        if collected:
+            return collected
+        raise last or DeliveryError(
+            "lista", "Pacote com duração casada não achei")
+
+    def list_servers(self) -> list[dict]:
+        return self._list_any("servers")
+
+    def list_customers(self) -> list[dict]:
+        return self._list_any("customers", allow_empty=True)
+
+    # Campo que o painel exige -> onde o valor já está no corpo.
+    _CUSTOMER_FIELD_ALIASES = {
+        "server": "server_id", "server_id": "server",
+        "package": "package_id", "package_id": "package",
+        "plan_id": "package_id", "plan": "package_id",
+        "bouquet_id": "package_id", "combo_id": "package_id",
+        "max_connections": "connections",
+        "screens": "connections", "telas": "connections",
+        "phone": "whatsapp", "whatsapp_number": "whatsapp",
+        "customer_name": "name", "username": "name",
+        "trial": "trial_hours", "trial_duration": "trial_hours",
+        "duration_hours": "trial_hours", "hours": "trial_hours",
+    }
+
+    def _create_customer_at(self, path: str, body: dict) -> dict:
+        """POST de criação adaptando ao 422 do painel.
+
+        422 = nada foi criado: seguro completar/renomear o campo
+        que o painel exigiu (valor já conhecido) e reenviar, igual
+        ao reset de revenda provado na v11/v12. Campo exigido sem
+        valor conhecido para e loga o nome — nunca chuta.
+        """
+        payload = dict(body)
+        converted: set = set()
+        for _round in range(5):
+            try:
+                return self.call("POST", path, payload)
+            except DeliveryError as exc:
+                if exc.status != 422 or not exc.errors:
+                    raise
+                changed = False
+                for field in exc.errors:
+                    field = str(field).split(".")[0]
+                    source = self._CUSTOMER_FIELD_ALIASES.get(field)
+                    if field not in payload and source in payload:
+                        payload[field] = payload[source]
+                        changed = True
+                    elif field in payload and field not in converted:
+                        # Tipo errado (ex.: connections "3" x 3):
+                        # alterna uma vez só, sem loop.
+                        value = payload[field]
+                        if isinstance(value, bool):
+                            continue
+                        if isinstance(value, int):
+                            payload[field] = str(value)
+                        elif isinstance(value, str) and \
+                                value.isdigit():
+                            payload[field] = int(value)
+                        else:
+                            continue
+                        converted.add(field)
+                        changed = True
+                self._diag(
+                    "Painel pediu campo(s) "
+                    + ", ".join(sorted(exc.errors))
+                    + f" na criação do cliente ({self.base}{path})"
+                    + (" — reenviando adaptado" if changed
+                       else " — sem valor conhecido, parei"))
+                if not changed:
+                    raise
+        raise DeliveryError(
+            "criar-cliente",
+            "Criação do cliente não fechou após adaptar campos")
+
+    def customer_details(self, row: dict) -> dict:
+        """Detalhes do cliente (bloco verbatim/M3U/host, se a rota
+        existir). Leitura só: rota que recusar é pulada; a linha
+        original volta se nenhuma abrir."""
+        cid = row_id(row)
+        if cid is None:
+            return row
+        for path in (f"/customers/{cid}", f"/customers/{cid}/details",
+                     f"/customer/{cid}"):
+            try:
+                data = self.call("GET", path)
+            except DeliveryError as exc:
+                if exc.step in ("sessao-expirada", "api-rate",
+                                "cloudflare"):
+                    raise
+                continue
+            node = data.get("data") if isinstance(data, dict) \
+                else None
+            if isinstance(node, dict) and node.get("username"):
+                merged = dict(row)
+                merged.update(node)
+                return merged
+        return row
+
+    def set_customer_connections(self, row: dict,
+                                 target: int) -> dict:
+        """Alterar Conexões (lista paga = 3; trial fica 1 por
+        ordem do Willian). PATCH/PUT adaptando ao 422 com os
+        valores existentes, igual ao reset de revenda provado."""
+        cid = row_id(row)
+        if cid is None:
+            raise DeliveryError(
+                "conexoes", "Cliente sem id — NÃO entreguei")
+        payload = {"connections": target,
+                   "max_connections": target}
+        last = None
+        for method in ("PATCH", "PUT"):
+            body = dict(payload)
+            for _round in range(8):
+                try:
+                    data = self.call(method, f"/customers/{cid}",
+                                     body)
+                    node = data.get("data") \
+                        if isinstance(data, dict) else None
+                    return node if isinstance(node, dict) else row
+                except DeliveryError as exc:
+                    last = exc
+                    if exc.step in ("sessao-expirada", "api-rate",
+                                    "cloudflare"):
+                        raise
+                    if exc.status in (404, 405):
+                        break
+                    if exc.status != 422 or not exc.errors:
+                        break
+                    added = False
+                    for field in exc.errors:
+                        field = str(field).split(".")[0]
+                        if field in body:
+                            continue
+                        value = row.get(field)
+                        if value in (None, "", [], {}):
+                            value = {
+                                "name": row.get("name") or "",
+                                "email": row.get("email") or "",
+                                "whatsapp": row.get("whatsapp")
+                                or "",
+                                "status": "ACTIVE",
+                            }.get(field)
+                        if value is None:
+                            continue
+                        body[field] = value
+                        added = True
+                    if not added:
+                        break
+                    self._diag(
+                        "Painel pediu campo(s) "
+                        + ", ".join(sorted(exc.errors))
+                        + f" no {method} de conexões — reenviando "
+                          "com os valores existentes")
+            if last is not None and last.status == 422:
+                break
+        raise last or DeliveryError(
+            "conexoes", "Alterar conexões não fechou")
+
+    def create_customer(self, body: dict) -> dict:
+        # Escrita só na base provada (call prova antes). Se o nome
+        # principal não existir (403/404/405 = nada foi criado),
+        # tenta a rota de clientes do mapa do bundle (sinônimos).
+        try:
+            return self._create_customer_at("/customers", body)
+        except DeliveryError as exc:
+            if exc.status not in (403, 404, 405):
+                raise
+            synonyms = set(self._ALIASES["customers"])
+            for route in self.discover_routes():
+                clean = route.replace("{id}", "").rstrip("/")
+                if clean.rsplit("/", 1)[-1].lower() not in synonyms \
+                        or "reseller-api" in clean:
+                    continue
+                path = clean
+                if self.base and path.startswith(self.base + "/"):
+                    path = path[len(self.base):]
+                if path == "/customers":
+                    continue
+                self._diag(f"Rota reserva de clientes: "
+                           f"{self.base}{path} (principal recusou)")
+                result = self._create_customer_at(path, body)
+                self._diag(f"Cliente criado pela rota reserva "
+                           f"{self.base}{path}")
+                return result
+            raise

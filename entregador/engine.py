@@ -1,0 +1,479 @@
+"""Parte 5b — motor de entrega: anti-duplicado em tudo.
+
+Invariantes (cada uma nasceu de um erro real):
+- Revenda existente nunca é recriada; sem senha salva, para e avisa.
+- Saldo ajustado 1x por pedido: retry não repõe crédito já usado.
+- Cliente/teste criado fica salvo por pedido: retry reaproveita.
+- Pacote só com duração casada; saldo final conferido antes de entregar.
+- Fulfill só depois de tudo provado; FULFILLED conferido na lojinha.
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Callable
+
+import requests
+
+from .background import LONG_PAUSE, MAX_ATTEMPTS, attempt_wait
+from .errors import DeliveryError, HumanVerificationRequired
+from .lojinha import Lojinha
+from .rules import (LIST_MONTHS, MIN_CREATE_CREDITS, PANEL, POS_VALUE,
+                    PRE_CREDITS, POS_INITIAL_CREDITS, choose_package,
+                    derive_user, format_customer_block, next_due_day3,
+                    norm, package_diag, package_score,
+                    packages_diag_lines, row_connections, row_credits,
+                    row_id, row_name, server_host, star_password,
+                    valid_user)
+from .sigma import SigmaClient
+from .state import State
+
+
+class Engine:
+    def __init__(self, state: State, sigma: SigmaClient,
+                 lojinha: Lojinha,
+                 on_log: Callable[[str], None] | None = None,
+                 on_human: Callable[[], None] | None = None,
+                 should_continue: Callable[[], bool] | None = None,
+                 on_error: Callable[[str], None] | None = None):
+        self.state, self.sigma, self.lojinha = state, sigma, lojinha
+        self.on_log = on_log or (lambda _m: None)
+        self.on_human = on_human
+        # Desligar para de verdade: conferido antes de CADA pedido.
+        self.should_continue = should_continue or (lambda: True)
+        # Erro vira estado da notificação, não só linha de log.
+        self.on_error = on_error
+
+    def log(self, msg: str) -> None:
+        self.state.log(msg)
+        self.on_log(msg)
+
+    # --- revenda pré/pós ---
+    def deliver_reseller(self, order: dict) -> dict:
+        plan = str(order.get("plan") or "")
+        credits = PRE_CREDITS.get(plan, 0)
+        pos_value = POS_VALUE.get(plan, "")
+        if not credits and not pos_value:
+            raise DeliveryError("revenda-dados", "Plano de revenda inválido")
+        oid = str(order.get("id") or "")
+        saved_user = self.state.get(f"revenda-user:{oid}")
+        password = self.state.get(f"revenda-pass:{oid}")
+        desired = derive_user(order)
+        if not valid_user(desired):
+            raise DeliveryError("revenda-dados", "Usuário derivado inválido")
+
+        existing = None
+        for candidate in (saved_user, desired,
+                          derive_user(order, with_suffix=True)):
+            if candidate and valid_user(candidate):
+                existing = self.sigma.find_reseller(candidate)
+                if existing:
+                    break
+        if existing:
+            if not password:
+                # Já existe (ex.: pre1 criado antes, saldo 5): redefine
+                # a senha pela sessão e entrega ESSA, sem duplicar.
+                password = star_password()
+                self.sigma.reset_reseller_password(
+                    existing, password,
+                    defaults={
+                        "name": order.get("name")
+                                or order.get("username") or "",
+                        "email": order.get("email") or "",
+                        "whatsapp": order.get("phone")
+                                    or order.get("whatsapp") or "",
+                        "role": "Revenda",
+                    })
+                self.state.set(f"revenda-pass:{oid}", password)
+                self.state.set(f"revenda-user:{oid}",
+                               str(existing.get("username")))
+                self.log("Revenda existente reaproveitada — "
+                         "senha redefinida, nada duplicado")
+            self._adjust_once(oid, existing,
+                              credits or POS_INITIAL_CREDITS)
+            return self._result(str(existing.get("username")), password,
+                                plan, credits, pos_value, reused=True)
+
+        if not password:
+            password = star_password()
+            self.state.set(f"revenda-pass:{oid}", password)
+        self.state.set(f"revenda-user:{oid}", desired)
+        body = {
+            "username": desired, "password": password,
+            "role": "Revenda Master" if credits > 50 else "Revenda",
+            "credits": max(credits, MIN_CREATE_CREDITS) if credits
+                       else POS_INITIAL_CREDITS,
+            "name": order.get("name") or order.get("username") or desired,
+            "email": order.get("email") or "",
+            "whatsapp": order.get("phone") or order.get("whatsapp") or "",
+        }
+        if pos_value:
+            body.update({
+                "membership_active": "YES",
+                "membership_type": "PER_ACTIVE_CUSTOMER",
+                "membership_cost": pos_value,
+                "membership_cost_extra": "0",
+                "membership_days_recurrency": 30,
+                "membership_expiry_date": next_due_day3().isoformat(),
+                "membership_expiry_time": "23:30",
+                "membership_credits_to_recharge": POS_INITIAL_CREDITS,
+                "membership_min_customers_to_charge": 0,
+                "membership_max_number_of_customers": 0,
+                "note": f"Pós-pago mensalista — R$ {pos_value},00/cliente",
+            })
+        else:
+            body["note"] = f"Pré-pago — pacote de {credits} créditos"
+        created = self.sigma.create_reseller(body)
+        row = created.get("data") or created
+        if not isinstance(row, dict) or not row.get("username"):
+            row = self.sigma.find_reseller(desired) or {}
+        if not row or str(row.get("username")) != desired:
+            raise DeliveryError(
+                "criar-revenda",
+                "Criação sem prova na lista — NÃO entreguei")
+        if credits:
+            self._adjust_once(oid, row, credits)
+        return self._result(desired, password, plan, credits,
+                            pos_value, reused=False)
+
+    def _adjust_once(self, oid: str, row: dict, target: int) -> None:
+        marker = f"revenda-ajustado:{oid}"
+        if self.state.get(marker) == str(target):
+            return
+        saldo = row_credits(row)
+        if saldo is None:
+            row = self.sigma.find_reseller(str(row.get("username"))) or row
+            saldo = row_credits(row)
+        if saldo is None or row_id(row) is None:
+            raise DeliveryError("saldo-revenda",
+                                "Saldo não conferido — NÃO entreguei")
+        if saldo > target:
+            self.sigma.remove_credits(row_id(row), saldo - target)
+        elif saldo < target:
+            self.sigma.add_credits(row_id(row), target - saldo)
+        fresh = self.sigma.find_reseller(str(row.get("username")))
+        if row_credits(fresh or {}) != target:
+            raise DeliveryError(
+                "saldo-revenda",
+                f"Saldo final {row_credits(fresh or {})} ≠ {target}")
+        self.state.set(marker, str(target))
+
+    @staticmethod
+    def _result(username, password, plan, credits, pos_value, reused):
+        if credits:
+            note = f"Pré-pago {credits} créditos"
+        else:
+            due = next_due_day3()
+            note = (f"Pós-pago plano {str(plan).removeprefix('pos')} — "
+                    f"R$ {pos_value} por conexão, "
+                    f"vencimento {due.strftime('%d/%m/%Y')} às 23:30, "
+                    "recorrência 30 dias, 100 créditos iniciais")
+        return {"panel": PANEL, "u": username, "p": password,
+                "note": note, "reused": reused}
+
+    # --- lista / teste ---
+    def deliver_customer(self, order: dict, trial: bool = False) -> dict:
+        oid = str(order.get("id") or "")
+        saved = self.state.get_json(f"cliente-result:{oid}")
+        if saved and not str(saved.get("full") or "").lstrip(
+                ).startswith("{"):
+            return saved
+        if saved:
+            # v25: resultado salvo com full JSON cru (erro real
+            # v24) não entrega de novo — reaproveita o cliente
+            # já criado e monta o bloco certo, sem duplicar.
+            found = self._find_created_customer(order, trial)
+            if found:
+                self.state.set_json(f"cliente-result:{oid}", found)
+                return found
+        marker = self.state.get(f"cliente-criando:{oid}")
+        if marker:
+            # Tentativa anterior pode ter criado e a resposta se
+            # perdeu: procura na lista em vez de criar outro.
+            found = self._find_created_customer(order, trial)
+            if found:
+                self.state.set_json(f"cliente-result:{oid}", found)
+                self.log("Cliente já criado reaproveitado — "
+                         "nada duplicado")
+                return found
+            # Marcador velho (>30 min) e nada na lista: a criação
+            # não vingou — limpa e tenta de novo, sem travar pra
+            # sempre (revisão Nemotron v18).
+            try:
+                age = time.time() - float(marker)
+            except ValueError:
+                age = 9999
+            if age <= 1800:
+                raise DeliveryError(
+                    "lista-duplicado",
+                    "Criação anterior sem prova na lista — NÃO "
+                    "recriei pra não duplicar; conferir no painel")
+            self.state.set(f"cliente-criando:{oid}", "")
+        server = next((s for s in self.sigma.list_servers()
+                       if "star" in norm(row_name(s))), None)
+        if not server:
+            raise DeliveryError("lista", "Servidor STAR PLAY não encontrado")
+        months = LIST_MONTHS.get(str(order.get("plan") or "1"), 1)
+        # v24: reconhecimento por nome/duração/tipo com score —
+        # "2HR - TESTE COMPLETO" (nome real) não tem "pacote" e a
+        # regra antiga recusava os 65 aninhados. require forte
+        # (>=80) faz a leitura tentar as reservas; a escolha final
+        # é o maior score, reserva fraca só sem completo nenhum.
+        rows = self.sigma.list_packages(
+            server,
+            require=lambda r: package_score(r, months, trial) >= 80)
+        package = choose_package(rows, months, trial)
+        if not package:
+            for line in packages_diag_lines(rows, "Pacotes vistos"):
+                self.log(line)
+            raise DeliveryError("lista", "Pacote com duração casada não achei")
+        self.log(f"Pacote escolhido: {package_diag(package)} "
+                 f"(score {package_score(package, months, trial)})")
+        # Trial = 1 conexão (ordem do Willian 2026-12-14);
+        # lista paga = 3 conexões, conferidas depois de criar.
+        target_conn = 1 if trial else 3
+        body = {"server_id": str(row_id(server)),
+                "package_id": str(row_id(package)),
+                "connections": target_conn,
+                "name": order.get("name") or order.get("username") or "",
+                "email": order.get("email") or "",
+                "whatsapp": order.get("phone") or ""}
+        if trial:
+            body["trial_hours"] = 2
+        self.state.set(f"cliente-criando:{oid}", str(time.time()))
+        try:
+            created = self.sigma.create_customer(body)
+        except DeliveryError as exc:
+            # Recusa provada do painel = nada foi criado: limpa o
+            # marcador pra próxima tentativa poder criar. Erro de
+            # rede mantém (pode ter criado e a resposta se perdeu).
+            if exc.status in (400, 401, 403, 404, 405, 422):
+                self.state.set(f"cliente-criando:{oid}", "")
+            raise
+        row = created.get("data") or created
+        if not isinstance(row, dict) or not row.get("username") \
+                or not row.get("password"):
+            found = self._find_created_customer(order, trial)
+            if found:
+                self.state.set_json(f"cliente-result:{oid}", found)
+                return found
+            raise DeliveryError(
+                "lista", "Cliente sem usuário/senha — NÃO entreguei")
+        result = self._customer_result(row, server, package, trial)
+        self.state.set_json(f"cliente-result:{oid}", result)
+        return result
+
+    def _customer_result(self, row, server=None, package=None,
+                         trial=False):
+        """Fecha a entrega do cliente: detalhes (bloco verbatim
+        se existir), conexões conferidas (paga=3, trial=1),
+        server = host/nome STAR PLAY, full formatado — nunca
+        JSON cru (conferência real do pedido 3fd4bdd6)."""
+        row = self.sigma.customer_details(row)
+        target = 1 if trial else 3
+        current = row_connections(row)
+        if not trial and current != target:
+            self.log(f"Conexões vieram {current} — alterando "
+                     f"pra {target} e conferindo")
+            updated = self.sigma.set_customer_connections(
+                row, target)
+            merged = dict(row)
+            merged.update(updated or {})
+            row = self.sigma.customer_details(merged)
+            if row_connections(row) != target:
+                fresh = next(
+                    (r for r in self.sigma.list_customers()
+                     if str(r.get("username"))
+                     == str(row.get("username"))), None)
+                if fresh:
+                    row = self.sigma.customer_details(
+                        {**row, **fresh})
+            if row_connections(row) != target:
+                raise DeliveryError(
+                    "conexoes",
+                    f"Conexões {row_connections(row)} ≠ {target} "
+                    "— NÃO entreguei")
+        elif trial and current not in (None, 1):
+            self.log(f"Trial com {current} conexões — mantido "
+                     "(teste pode ser 1, sem forçar)")
+        host = server_host(row, server)
+        return {
+            "server": host or row_name(server or {})
+                      or "STAR PLAY - IPTV",
+            "user": str(row["username"]),
+            "pass": str(row["password"]),
+            "full": format_customer_block(
+                row, server, package, trial,
+                connections=target if not trial
+                else (current or 1)),
+        }
+
+    def _find_created_customer(self, order: dict,
+                               trial: bool = False) -> dict | None:
+        email = norm(str(order.get("email") or ""))
+        name = norm(str(order.get("name")
+                        or order.get("username") or ""))
+        try:
+            rows = self.sigma.list_customers()
+        except DeliveryError:
+            return None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if not row.get("username") or not row.get("password"):
+                continue
+            same_email = email and norm(
+                str(row.get("email") or "")) == email
+            same_name = name and norm(
+                str(row.get("name") or "")) == name
+            if same_email or same_name:
+                return self._customer_result(row, trial=trial)
+        return None
+
+    # --- fila ---
+    def ensure_login(self) -> bool:
+        try:
+            self.sigma.login()
+            return True
+        except HumanVerificationRequired as exc:
+            self.log(f"Sigma falhou ({exc.step}): {exc}")
+            if self.on_human:
+                self.on_human()
+            return False
+
+    # --- limite de tentativas por pedido ---
+    def _attempt_state(self, oid: str) -> dict:
+        data = self.state.get_json(f"tentativas:{oid}", {}) or {}
+        return data if isinstance(data, dict) else {}
+
+    def _register_failure(self, oid: str, name: str,
+                          reason: str) -> None:
+        """Conta a falha, agenda a espera e avisa. Nunca martelar:
+        3 tentativas, depois pausa longa (ordem do Willian)."""
+        data = self._attempt_state(oid)
+        failures = int(data.get("n") or 0) + 1
+        wait = attempt_wait(failures)
+        self.state.set_json(f"tentativas:{oid}", {
+            "n": 0 if failures >= MAX_ATTEMPTS else failures,
+            "next": time.time() + wait, "last": reason})
+        if failures >= MAX_ATTEMPTS:
+            msg = (f"⚠️ {name}: {MAX_ATTEMPTS} tentativas falharam "
+                   f"({reason}). Pausa de {LONG_PAUSE // 60} min sem "
+                   "tentar, pra não bloquear o painel.")
+        else:
+            msg = (f"⚠️ {name}: tentativa {failures}/"
+                   f"{MAX_ATTEMPTS} falhou ({reason}). "
+                   f"Próxima em {wait // 60} min.")
+        self.log(msg)
+        self.state.set_json("notif_estado", {
+            "erro": True, "texto": f"Erro entregando {name}: {reason}",
+            "at": int(time.time())})
+        if self.on_error:
+            self.on_error(msg)
+
+    def run_once(self) -> int:
+        # Trava entre processos (tela + serviço): sem ela, os dois
+        # entregam o mesmo pedido e furam o limite de tentativas.
+        lock = self.state.get_json("delivery_lock", {}) or {}
+        owner = str(id(self))
+        if lock.get("owner") not in (None, "", owner) and \
+                time.time() - float(lock.get("at") or 0) < 180:
+            return 0
+        self.state.set_json("delivery_lock",
+                            {"owner": owner, "at": time.time()})
+        try:
+            return self._run_once_locked()
+        finally:
+            self.state.set_json("delivery_lock", {})
+
+    def _run_once_locked(self) -> int:
+        done = 0
+        orders = self.lojinha.pending()
+        if orders:
+            self.log(f"Fila consultada: {len(orders)} pedido(s) "
+                     "aguardando")
+        for order in orders:
+            if not self.should_continue():
+                self.log("Desligado — parei antes de tentar, "
+                         "nenhuma tentativa depois do desligar")
+                break
+            product = str(order.get("product") or "")
+            name = order.get("username") or order.get("name") or ""
+            oid = str(order.get("id") or "")
+            data = self._attempt_state(oid)
+            next_try = float(data.get("next") or 0)
+            if next_try > time.time():
+                # Em pausa: não tenta, não martela, não spama o log.
+                last_skip = float(data.get("skip_log") or 0)
+                if time.time() - last_skip > 600:
+                    data["skip_log"] = time.time()
+                    self.state.set_json(f"tentativas:{oid}", data)
+                    mins = max(1, int((next_try - time.time()) // 60))
+                    self.log(f"Pedido {product} de {name} em pausa "
+                             f"após erro — próxima tentativa em "
+                             f"~{mins} min")
+                continue
+            self.log(f"Pedido {product} de {name} — entregando")
+            try:
+                if product == "revenda":
+                    r = self.deliver_reseller(order)
+                    body = {k: r[k] for k in ("panel", "u", "p", "note")}
+                elif product in ("trial", "app"):
+                    body = self.deliver_customer(
+                        order, trial=product == "trial")
+                else:
+                    self.log(f"Produto {product} manual — pulado")
+                    continue
+                if not self.should_continue():
+                    self.log("Desligado no meio — não confirmei a "
+                             "entrega; ela retoma ao religar, sem "
+                             "duplicar")
+                    break
+                # emailBuyer: sem a flag o Worker não manda o
+                # e-mail de entrega ao comprador (erro real v12).
+                body["emailBuyer"] = True
+                self.lojinha.fulfill(oid, body)
+                done += 1
+                self.state.set_json(f"tentativas:{oid}", {})
+                self.state.set_json("notif_estado", {
+                    "erro": False,
+                    "texto": "Vigiando a fila — entrega automática",
+                    "at": int(time.time())})
+                self.log(f"✅ Entregue {product} de {name}")
+            except HumanVerificationRequired as exc:
+                self.log(f"Sigma falhou ({exc.step}): {exc}")
+                self.state.set_json(f"tentativas:{oid}", {
+                    "n": 0, "next": time.time() + LONG_PAUSE,
+                    "last": "verificação humana"})
+                self.state.set_json("notif_estado", {
+                    "erro": True,
+                    "texto": "Painel pede login — abra o Entregador",
+                    "at": int(time.time())})
+                if self.on_human:
+                    self.on_human()
+                break
+            except DeliveryError as exc:
+                if exc.step != "cloudflare":
+                    self.log(f"Sigma falhou ({exc.step}): {exc}")
+                    self._register_failure(oid, name, str(exc)[:90])
+                    continue
+                # Desafio Cloudflare mesmo pela WebView: repetir
+                # só aperta a proteção. Pausa longa e pede login
+                # no painel (a liberação nasce lá), igual à
+                # verificação humana.
+                self.log(f"Sigma falhou ({exc.step}): {exc}")
+                self.state.set_json(f"tentativas:{oid}", {
+                    "n": 0, "next": time.time() + LONG_PAUSE,
+                    "last": "cloudflare"})
+                self.state.set_json("notif_estado", {
+                    "erro": True,
+                    "texto": "Painel pede login — abra o Entregador",
+                    "at": int(time.time())})
+                if self.on_human:
+                    self.on_human()
+                break
+            except requests.RequestException as exc:
+                self.sigma.logged_in = False
+                self.log(f"Erro de rede entregando {name}: {exc}")
+                self._register_failure(oid, name, "sem conexão")
+        return done

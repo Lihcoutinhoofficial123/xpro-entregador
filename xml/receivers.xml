@@ -1,0 +1,11 @@
+<receiver android:name="com.xpro.xproentregador.BootReceiver" android:enabled="true" android:exported="true">
+    <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+    </intent-filter>
+</receiver>
+<receiver android:name="com.xpro.xproentregador.NotificationDismissReceiver" android:enabled="true" android:exported="false">
+    <intent-filter>
+        <action android:name="com.xpro.xproentregador.NOTIF_DISMISSED" />
+    </intent-filter>
+</receiver>

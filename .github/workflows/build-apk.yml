@@ -1,0 +1,103 @@
+name: Build APK (Entregador Python)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Testes do núcleo
+        run: |
+          pip install --quiet requests
+          python -m unittest discover -s tests -v
+          python ci/replica_trial.py
+
+      - name: Dependências de sistema do Buildozer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            git zip unzip autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
+            cmake libffi-dev libssl-dev automake ccache
+
+      - name: Cache do Buildozer
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-v17-${{ hashFiles('buildozer.spec') }}
+          restore-keys: buildozer-v17-
+
+      - name: Instalar Buildozer
+        run: |
+          pip install --quiet "buildozer==1.5.0" "cython==3.0.11"
+          python ci/patch_buildozer.py
+
+      - name: Assinatura fixa (atualizar por cima sem apagar dados)
+        env:
+          KEYSTORE_B64: ${{ secrets.ENTREGADOR_DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          test -s ~/.android/debug.keystore
+
+      - name: Gerar APK (debug)
+        run: yes | buildozer android debug
+
+      - name: Reassinar com a chave fixa (mesma assinatura sempre)
+        run: |
+          APK=$(ls bin/*.apk | head -1)
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" sign --ks ~/.android/debug.keystore \
+            --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias androiddebugkey "$APK"
+          # Certificado TEM que ser o da chave fixa (v16/v17):
+          # diferente = nao instala por cima, build falha aqui.
+          "$APKSIGNER" verify --print-certs "$APK" | grep -qi \
+            "bbb052e072f25636bde199db2fa59aba70201b8ed0f44008974e1ab9d1f73aa5"
+          echo "CERTIFICADO FIXO OK"
+
+      - name: Conferir APK gerado
+        run: |
+          ls -lh bin/
+          APK=$(ls bin/*.apk | head -1)
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          unzip -l "$APK" | head -20
+
+      - name: Conferir manifesto (tipo do servico + boot receiver)
+        run: |
+          APK=$(ls bin/*.apk | head -1)
+          AAPT=$(ls $ANDROID_HOME/build-tools/*/aapt2 | sort -V | tail -1)
+          "$AAPT" dump xmltree "$APK" --file AndroidManifest.xml > manifest.txt
+          grep -i "foregroundServiceType" manifest.txt
+          grep -i "BootReceiver" manifest.txt
+          grep -i "POST_NOTIFICATIONS" manifest.txt
+          echo "MANIFESTO OK"
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: XProEntregador-Python-APK
+          path: bin/*.apk
+          if-no-files-found: error
