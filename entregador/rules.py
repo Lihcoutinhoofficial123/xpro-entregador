@@ -532,33 +532,100 @@ def _fmt_date(value: str) -> str:
     return value or ""
 
 
+def _block_signature(value: str) -> bool:
+    """Assinatura do bloco real (espelho do app antigo, provado
+    no aparelho v15/v16): qualquer uma destas marca o texto de
+    Detalhes do Cliente — exigir STARPLAY+APLICATIVO juntos
+    rejeitava variante legítima do painel."""
+    n = norm(value)
+    return ("detalhes do cliente" in n
+            or "informacoes de acesso" in n
+            or ("bem-vindo" in n and "starplay" in n)
+            or ("sua tv completa" in n and "star play" in n))
+
+
 def verbatim_block(row: dict) -> str:
     """Texto de detalhes do painel, se a linha o trouxer.
 
     Só aceita bloco de verdade: contém o usuário, não é JSON e
-    tem assinatura/seção do painel. Senão devolve "" e o bloco
-    é montado por format_customer_block."""
+    tem assinatura do painel. Senão devolve "" e o bloco é
+    montado por format_customer_block. Entre candidatos, vence
+    o MAIOR (o completo, com aplicativos/códigos — v27: bloco
+    resumido não serve, cada aplicativo parceiro tem senha/
+    código próprio no texto do painel)."""
     username = str(row.get("username") or "")
+    best = ""
     stack = [row]
     seen = 0
-    while stack and seen < 60:
+    while stack and seen < 200:
         node = stack.pop()
         seen += 1
         if isinstance(node, dict):
-            for key, value in node.items():
+            for value in node.values():
                 if isinstance(value, str) and len(value) > 400 \
                         and not value.lstrip().startswith("{") \
                         and username and username in value \
-                        and ("STARPLAY" in value
-                             or "STAR PLAY" in value) \
-                        and ("APLICATIVO" in value.upper()
-                             or "INFORMAÇÕES DE ACESSO" in value):
-                    return value.strip()
+                        and _block_signature(value) \
+                        and len(value.strip()) > len(best):
+                    best = value.strip()
                 if isinstance(value, (dict, list)):
                     stack.append(value)
         elif isinstance(node, list):
             stack.extend(node)
-    return ""
+    return best
+
+
+_APP_LIST_KEYS = ("partner_apps", "partnerapps", "applications",
+                  "aplicativos", "apps", "app", "players",
+                  "partner_applications")
+_APP_NAME_KEYS = ("name", "title", "label", "app_name",
+                  "application", "aplicativo")
+_APP_SECRET_KEYS = ("code", "codigo", "password", "senha", "pin",
+                    "activation_code", "access_code", "key",
+                    "chave", "token")
+_APP_LINK_KEYS = ("url", "link", "download_url", "download",
+                  "store_url")
+
+
+def partner_apps_from(row: dict) -> list[dict]:
+    """Aplicativos parceiros ESTRUTURADOS da linha/detalhes.
+
+    v27 (ordem do Willian): cada aplicativo parceiro tem senha/
+    código próprio — lista só com nome não ativa nada. Se a
+    rota de detalhes devolver os aplicativos como dados (nome +
+    código/senha/link), eles entram no bloco com o valor real
+    do painel. Nada aqui inventa código: sem dado, lista vazia
+    e o bloco montado segue só com os nomes conhecidos."""
+    found: list[dict] = []
+    seen_names: set = set()
+    stack = [row]
+    seen = 0
+    while stack and seen < 200:
+        node = stack.pop()
+        seen += 1
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if str(key).lower() in _APP_LIST_KEYS \
+                        and isinstance(value, list):
+                    for item in value:
+                        if not isinstance(item, dict):
+                            continue
+                        name = _pick(item, _APP_NAME_KEYS)
+                        if not name or norm(name) in seen_names:
+                            continue
+                        secret = _pick(item, _APP_SECRET_KEYS)
+                        link = _pick(item, _APP_LINK_KEYS)
+                        if not secret and not link:
+                            continue
+                        seen_names.add(norm(name))
+                        found.append({"name": name,
+                                      "secret": secret,
+                                      "link": link})
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
 
 
 def format_customer_block(row: dict, server: dict | None = None,
@@ -612,10 +679,25 @@ def format_customer_block(row: dict, server: dict | None = None,
         lines.append(f"📆 Vencimento: {expiry}")
     if connections:
         lines.append(f"📊 Conexões: {connections}")
-    lines += ["", "📱 APLICATIVOS PARCEIROS",
-              "Instale um dos aplicativos abaixo na sua TV/celular "
-              "e entre com o usuário e a senha acima:"]
-    lines += [f"• {app}" for app in PARTNER_APPS]
+    apps = partner_apps_from(row)
+    lines += ["", "📱 APLICATIVOS PARCEIROS"]
+    if apps:
+        # Com código/senha de cada aplicativo, valor real do
+        # painel (v27) — é o que ativa o aplicativo parceiro.
+        lines.append("Instale um dos aplicativos abaixo e use "
+                     "o código/senha dele:")
+        for app in apps:
+            line = f"• {app['name']}"
+            if app["secret"]:
+                line += f": {app['secret']}"
+            if app["link"]:
+                line += f" — {app['link']}"
+            lines.append(line)
+    else:
+        lines.append("Instale um dos aplicativos abaixo na sua "
+                     "TV/celular e entre com o usuário e a "
+                     "senha acima:")
+        lines += [f"• {app}" for app in PARTNER_APPS]
     if m3u or m3u_short:
         lines += ["", "🔗 LINKS DE REPRODUÇÃO"]
         if m3u:

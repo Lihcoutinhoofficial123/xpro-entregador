@@ -22,9 +22,10 @@ from .rules import (LIST_MONTHS, MIN_CREATE_CREDITS, PANEL, POS_VALUE,
                     PRE_CREDITS, POS_INITIAL_CREDITS, choose_package,
                     derive_user, format_customer_block, next_due_day3,
                     norm, package_diag, package_score,
-                    packages_diag_lines, row_connections, row_credits,
-                    row_id, row_name, server_host, star_password,
-                    valid_user)
+                    packages_diag_lines, partner_apps_from,
+                    row_connections, row_credits, row_id, row_name,
+                    server_host, star_password, valid_user,
+                    verbatim_block)
 from .sigma import SigmaClient
 from .state import State
 
@@ -175,8 +176,18 @@ class Engine:
     def deliver_customer(self, order: dict, trial: bool = False) -> dict:
         oid = str(order.get("id") or "")
         saved = self.state.get_json(f"cliente-result:{oid}")
-        if saved and not str(saved.get("full") or "").lstrip(
-                ).startswith("{"):
+        saved_full = str((saved or {}).get("full") or "")
+        # v27: bloco montado resumido (aplicativos só com nome,
+        # sem Cód downloader/Ntdow/link apk) também não reentrega
+        # — reaproveita o cliente criado e caça o verbatim do
+        # botão Copiar do painel, sem duplicar (ordem do Willian
+        # 2026-12-14 18:48, print da caixa de sucesso).
+        resumido = ("APLICATIVOS PARCEIROS" in saved_full
+                    and not any(m in saved_full for m in
+                                ("Cód", "Código", "Ntdow", ".apk"))
+                    and "downloader" not in saved_full.lower())
+        if saved and not saved_full.lstrip().startswith("{") \
+                and not resumido:
             return saved
         if saved:
             # v25: resultado salvo com full JSON cru (erro real
@@ -186,6 +197,11 @@ class Engine:
             if found:
                 self.state.set_json(f"cliente-result:{oid}", found)
                 return found
+            if resumido and not saved_full.lstrip(
+                    ).startswith("{"):
+                # Não achou pra melhorar o bloco: entrega o
+                # salvo resumido em vez de recriar/duplicar.
+                return saved
         marker = self.state.get(f"cliente-criando:{oid}")
         if marker:
             # Tentativa anterior pode ter criado e a resposta se
@@ -297,6 +313,20 @@ class Engine:
             self.log(f"Trial com {current} conexões — mantido "
                      "(teste pode ser 1, sem forçar)")
         host = server_host(row, server)
+        block = verbatim_block(row)
+        apps = partner_apps_from(row)
+        if block:
+            self.log(f"Bloco verbatim do painel capturado "
+                     f"({len(block)} caracteres, caixa do botão "
+                     "Copiar) — vai inteiro no full")
+        elif apps:
+            self.log(f"Aplicativos parceiros com código/senha "
+                     f"do painel: {len(apps)} — bloco montado "
+                     "com os códigos reais")
+        else:
+            self.log("Bloco verbatim NÃO veio das rotas de "
+                     "detalhes — entregando montado e registrando "
+                     "as rotas/chaves no log pra caçar a fonte")
         return {
             "server": host or row_name(server or {})
                       or "STAR PLAY - IPTV",

@@ -118,7 +118,8 @@ class Replica(BaseHTTPRequestHandler):
             # Mapa real v23 (trecho): rotas da sessão da SPA.
             body = (b'a="/Plan";b="/Servers";c="/Packages";'
                     b'd="/Trial";e="/Bouquets";'
-                    b'f.get("/api/customers");g.get("/api/server")')
+                    b'f.get("/api/customers");g.get("/api/server");'
+                    b'h.get("/api/customers/${id}/details")')
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(body)))
@@ -152,6 +153,30 @@ class Replica(BaseHTTPRequestHandler):
             return self._json(404, {"message": "not found"})
         if self.path == "/api/customers":
             return self._json(200, {"data": []})
+        if self.path == "/api/customers/9/details":
+            # v27: caixa de sucesso do painel (botao Copiar) —
+            # bloco verbatim com Cod downloader/Ntdow/link apk
+            # de cada aplicativo parceiro, M3U completo/curto/
+            # HLS/SSIPTV, renovacao e informacoes da conta.
+            block = (
+                "🚀 BEM-VINDO À STARPLAY 🚀\n"
+                "🌐 INFORMAÇÕES DE ACESSO\n"
+                "👤 Usuário: teste123\n🔑 Senha: Star1234\n"
+                "📱 APLICATIVOS PARCEIROS\n"
+                "STAR TIVIMATE — Cód downloader: 111111 — "
+                "Cód Ntdow: 222 — apk: https://exemplo.invalid/t.apk\n"
+                "STAR FLIX — Cód downloader: 333333 — "
+                "Cód Ntdow: 444 — apk: https://exemplo.invalid/f.apk\n"
+                + "linha do painel\n" * 30
+                + "🔗 LINKS DE REPRODUÇÃO\nM3U completo: x\n"
+                  "M3U curto: y\nHLS: z\nSSIPTV: w\n"
+                  "💳 GERENCIAR PLANO/PAGAMENTOS\nrenovação: link\n"
+                  "📅 INFORMAÇÕES DA CONTA\nConexões: 1\n"
+                  "⚡ STAR PLAY — SUA TV COMPLETA! ⚡")
+            return self._json(200, {"data": {
+                "id": 9, "username": "teste123",
+                "password": "Star1234", "connections": 1,
+                "details": block}})
         if self.path.startswith("/api/customers/"):
             return self._json(404, {"message": "not found"})
         return self._json(404, {"message": "not found"})
@@ -275,8 +300,11 @@ def main():
     assert http.fulfilled[0][1]["user"] == "teste123"
     full = http.fulfilled[0][1]["full"]
     assert not full.lstrip().startswith("{"), full[:80]
-    assert "APLICATIVOS PARCEIROS" in full and "Quick Player" in full
+    assert "APLICATIVOS PARCEIROS" in full
+    assert "Cód downloader: 111111" in full, full
+    assert "Cód Ntdow: 444" in full and "SSIPTV: w" in full
     assert "Conexões: 1" in full and "reseller" not in full
+    assert ("GET", "/api/customers/9/details") in CALLS, CALLS
     assert http.fulfilled[0][1]["server"] == "http://stappbr.top:8080"
     assert state.get("sigma_base") == "/api"
     assert sigma.auth_mode == "cookie+xsrf", sigma.auth_mode

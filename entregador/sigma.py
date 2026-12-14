@@ -20,8 +20,9 @@ from urllib.parse import unquote, urljoin, urlparse
 import requests
 
 from .errors import DeliveryError, HumanVerificationRequired
-from .rules import (PANEL, norm, packages_diag_lines, row_credits,
-                    row_id)
+from .rules import (PANEL, norm, packages_diag_lines,
+                    partner_apps_from, row_credits, row_id,
+                    verbatim_block)
 from .session import Identity, _token_in
 from .transport import (TransportUnavailable, is_cloudflare_challenge,
                         merge_response_cookies)
@@ -359,7 +360,17 @@ class SigmaClient:
                  "planos", "bouquet", "bouquets", "combo",
                  "combos", "product", "products", "server",
                  "servers", "servidor", "servidores", "credit",
-                 "credits", "dashboard", "trial")
+                 "credits", "dashboard", "trial",
+                 # v27: a rota do bloco verbatim (Detalhes do
+                 # Cliente / copiar / compartilhar) precisa
+                 # entrar no mapa — sem estas palavras ela era
+                 # descartada na extração do bundle.
+                 "detail", "details", "detalhe", "detalhes",
+                 "playlist", "message", "mensagem", "share",
+                 "copy", "copiar", "template", "whatsapp",
+                 "app", "apps", "application", "applications",
+                 "aplicativo", "aplicativos", "partner",
+                 "partners", "activation", "ativar")
     # Rota de prova: /resellers é a ÚNICA leitura provada no
     # aparelho (v12, base /api). /servers responde 403 em todas as
     # bases (v17, trial travado) — provar a base por ele condenava
@@ -491,6 +502,17 @@ class SigmaClient:
         return None
 
     def _shape_ok(self, path: str, data, allow_empty=False) -> bool:
+        # v27: leitura de UM cliente (detalhes) devolve objeto,
+        # não lista — a validação antiga só aceitava lista e
+        # rejeitava a rota de detalhes mesmo com 200 e bloco
+        # dentro; a entrega caía no bloco montado resumido
+        # (reclamação real do Willian 2026-12-14 18:48).
+        if isinstance(data, dict):
+            node = data.get("data") \
+                if isinstance(data.get("data"), dict) else data
+            if isinstance(node, dict) and (
+                    node.get("username") or node.get("id")):
+                return True
         rows = self._rows(data, path.strip("/").split("/")[0])
         if rows is None:
             return False
@@ -1077,29 +1099,89 @@ class SigmaClient:
             "criar-cliente",
             "Criação do cliente não fechou após adaptar campos")
 
+    def _details_candidates(self, cid) -> list[str]:
+        """Rotas de detalhes: primeiro as do mapa do bundle
+        (a chamada real que a tela Detalhes do Cliente faz),
+        depois os nomes prováveis. Só leitura, teto de 10."""
+        out: list[str] = []
+        for route in self.discover_routes():
+            if "{id}" not in route:
+                continue
+            low = route.lower()
+            if "customer" not in low and "cliente" not in low:
+                continue
+            path = route.replace("{id}", str(cid))
+            if self.base and path.startswith(self.base + "/"):
+                path = path[len(self.base):]
+            elif path.startswith("/api/") and self.base == "/api":
+                path = path[4:]
+            if path not in out:
+                out.append(path)
+        # Rota com details/playlist/message na frente: é onde o
+        # bloco verbatim mora; a linha pura vem depois.
+        out.sort(key=lambda p: 0 if any(
+            w in p.lower() for w in
+            ("detail", "detalhe", "playlist", "message",
+             "mensagem", "share", "copy", "template")) else 1)
+        for path in (f"/customers/{cid}/details",
+                     f"/customers/{cid}/detail",
+                     f"/customers/{cid}/playlist",
+                     f"/customers/{cid}/message",
+                     f"/customers/{cid}",
+                     f"/customer/{cid}"):
+            if path not in out:
+                out.append(path)
+        return out[:10]
+
     def customer_details(self, row: dict) -> dict:
-        """Detalhes do cliente (bloco verbatim/M3U/host, se a rota
-        existir). Leitura só: rota que recusar é pulada; a linha
-        original volta se nenhuma abrir."""
+        """Detalhes do cliente: caça o bloco verbatim do painel
+        (caixa certinha, com senha/código de cada aplicativo
+        parceiro — ordem do Willian 2026-12-14 18:48).
+
+        Leitura só. Para na primeira rota que trouxer o bloco
+        verbatim ou aplicativos estruturados com código; senão
+        fica com a linha mais completa que abrir. O log registra
+        rota + chaves devolvidas (nunca valores/senhas), pra
+        próxima prova no aparelho dizer exatamente onde o bloco
+        mora se ele não vier."""
         cid = row_id(row)
         if cid is None:
             return row
-        for path in (f"/customers/{cid}", f"/customers/{cid}/details",
-                     f"/customer/{cid}"):
+        if verbatim_block(row) or partner_apps_from(row):
+            return row
+        best = row
+        for path in self._details_candidates(cid):
             try:
                 data = self.call("GET", path)
             except DeliveryError as exc:
                 if exc.step in ("sessao-expirada", "api-rate",
                                 "cloudflare"):
                     raise
+                self._diag(f"Detalhes {self.base}{path}: "
+                           f"{exc.step} — próxima rota")
                 continue
             node = data.get("data") if isinstance(data, dict) \
                 else None
-            if isinstance(node, dict) and node.get("username"):
-                merged = dict(row)
-                merged.update(node)
+            if not isinstance(node, dict):
+                node = data if isinstance(data, dict) else {}
+            if not node:
+                continue
+            merged = dict(best)
+            merged.update(node)
+            if not merged.get("username"):
+                merged["username"] = row.get("username")
+            keys = ",".join(sorted(str(k) for k in node)[:24])
+            block = verbatim_block(merged)
+            apps = partner_apps_from(merged)
+            self._diag(
+                f"Detalhes {self.base}{path}: chaves=[{keys}] "
+                f"bloco_verbatim={'sim ' + str(len(block)) if block else 'nao'} "
+                f"apps_com_codigo={len(apps)}")
+            if len(merged) >= len(best):
+                best = merged
+            if block or apps:
                 return merged
-        return row
+        return best
 
     def set_customer_connections(self, row: dict,
                                  target: int) -> dict:
