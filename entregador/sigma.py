@@ -90,6 +90,11 @@ class SigmaClient:
     _routes: list = field(default_factory=list)
     _diag_done: bool = False
     _discovered: bool = False
+    # v32: textos do bundle já baixados na descoberta de rotas —
+    # é neles que moram as opções do formulário (value/label da
+    # permissão) quando a lista não traz o valor interno.
+    _bundle_texts: list = field(default_factory=list)
+    _role_cache: dict = field(default_factory=dict)
 
     # --- cookies ---
     def export_cookies(self) -> dict:
@@ -400,7 +405,11 @@ class SigmaClient:
                  "copy", "copiar", "template", "whatsapp",
                  "app", "apps", "application", "applications",
                  "aplicativo", "aplicativos", "partner",
-                 "partners", "activation", "ativar")
+                 "partners", "activation", "ativar",
+                 # v32: opções do formulário de revenda (valor
+                 # interno da permissão) moram em rotas assim.
+                 "role", "roles", "permission", "permissions",
+                 "option", "options", "form", "create")
     # Rota de prova: /resellers é a ÚNICA leitura provada no
     # aparelho (v12, base /api). /servers responde 403 em todas as
     # bases (v17, trial travado) — provar a base por ele condenava
@@ -472,6 +481,9 @@ class SigmaClient:
                 seen.add(url)
                 js = self._http("GET", url, timeout=30)
                 text = js.text or ""
+                if text and sum(len(t) for t in
+                                self._bundle_texts) < 12_000_000:
+                    self._bundle_texts.append(text)
                 for route in self.extract_routes(text):
                     if route not in routes:
                         routes.append(route)
@@ -840,6 +852,18 @@ class SigmaClient:
         raise last or DeliveryError(
             "api-auth", f"Nenhuma rota de {resource} abriu")
 
+    def _row_role_value(self, row: dict):
+        label = None
+        for key in self._LABEL_KEYS:
+            if isinstance(row.get(key), str) and row.get(key):
+                label = row[key]
+                break
+        if label:
+            pairs = self._role_values_from(row, label)
+            if pairs:
+                return pairs[0][0]
+        return row.get("role") or label or "Revenda"
+
     def reset_reseller_password(self, row_or_id, password: str,
                                 defaults: dict | None = None):
         """Revenda existente sem senha salva: redefine e entrega.
@@ -879,12 +903,12 @@ class SigmaClient:
             if defaults.get(field) not in (None, ""):
                 return defaults[field]
             known = {
-                # v31: o valor que a API guarda (row["role"]) manda;
-                # "Revenda" é só o rótulo da tela — mandar o rótulo
-                # tomou 400 "sem permissão para criar um revenda
-                # com essa permissão" na criação (2026-12-14 20:25).
-                "role": row.get("role") or row.get("role_label")
-                        or "Revenda",
+                # v31/v32: o valor interno que a API guarda
+                # manda; "Revenda" é só o rótulo da tela —
+                # mandar o rótulo tomou 400 na criação
+                # (2026-12-14 20:25 e 20:40). Aprende de
+                # qualquer campo irmão do rótulo na linha.
+                "role": self._row_role_value(row),
                 "credits": row_credits(row) if row_credits(row)
                            is not None else 0,
                 "name": username,
@@ -954,53 +978,370 @@ class SigmaClient:
                 return row
         return None
 
-    def _role_candidates(self, target_label: str) -> list:
-        """Valores CONHECIDOS da permissão, na ordem de tentativa.
+    # --- v32: aprender o valor interno da permissão ---
+    # Erro real repetido (2026-12-14 20:25 v30, 20:40 v31):
+    # POST /api/resellers -> 400 "Você não tem permissão para
+    # criar um revenda com essa permissão" e NENHUM valor
+    # aprendido no log. A v31 só aprendia de linhas com
+    # role_label — a lista real aparentemente não traz esse
+    # campo, então ela caiu no rótulo "Revenda" de novo, calada.
+    # Agora: (1) o log registra os campos de permissão vistos
+    # na lista (sanitizado, sem dado pessoal); (2) o valor se
+    # aprende de QUALQUER campo da linha (role, permission,
+    # type, group, level, profile, *_id, objeto aninhado);
+    # (3) sem valor na lista, busca no detalhe de revenda
+    # existente, nas opções do formulário no bundle da SPA e
+    # nas rotas de opções do mapa. Só valor que o próprio
+    # painel mostra entra na fila de tentativas — nunca chute.
+    _PERM_KEY = re.compile(
+        r"role|permission|permiss|type|group|level|profile|"
+        r"access|master|parent|owner|country|can_create|"
+        r"is_master|reseller_type", re.I)
+    _LABEL_KEYS = ("label", "name", "title", "text", "nome",
+                   "role_label", "permission_label", "role_name",
+                   "permission_name", "type_label", "type_name",
+                   "group_label", "group_name")
+    _VALUE_KEYS = ("role", "permission", "type", "group",
+                   "level", "profile", "access", "value",
+                   "code", "key", "role_id", "permission_id",
+                   "type_id", "group_id", "level_id",
+                   "profile_id", "id")
 
-        Erro real (2026-12-14 20:25, v30): POST /api/resellers com
-        role="Revenda" -> 400 "Você não tem permissão para criar
-        um revenda com essa permissão". "Revenda" é o rótulo que a
-        tela mostra; a API guarda outro valor (a linha da lista
-        traz role + role_label). A criação nova pela API nunca
-        tinha passado — a prova das 09:58 reaproveitou revenda
-        existente. Então o valor certo se APRENDE da lista de
-        revendas do próprio painel: linhas cujo role_label é o
-        alvo entregam o role real. Depois vem o rótulo (valor que
-        já era enviado). Nada além disso: valor novo não se chuta.
-        Regra do Willian segue no motor: Revenda até 30 créditos,
-        Revenda Master só acima de 50 — aqui só troca a
-        representação do MESMO alvo.
-        """
-        candidates: list = []
+    @staticmethod
+    def _nodes(obj, depth=0):
+        """Todo dict dentro da estrutura (linha, aninhados)."""
+        if depth > 4:
+            return
+        if isinstance(obj, dict):
+            yield obj
+            for value in obj.values():
+                yield from SigmaClient._nodes(value, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:80]:
+                yield from SigmaClient._nodes(item, depth + 1)
+
+    @staticmethod
+    def _safe_perm_value(key: str, value) -> str | None:
+        """Valor seguro pra log: escalar curto, sem dado
+        pessoal. Id de pai/master vira <id> (só presença)."""
+        low = str(key).lower()
+        if any(w in low for w in ("parent", "master_reseller",
+                                  "owner")) and \
+                value not in (None, "", 0):
+            return "<id>"
+        if isinstance(value, bool):
+            return str(value)
+        if isinstance(value, (int, float)):
+            return str(value)
+        if isinstance(value, str) and 0 < len(value) <= 40 \
+                and "@" not in value and re.fullmatch(
+                    r"[A-Za-zÀ-ÿ0-9 _.\-/]+", value):
+            return value
+        return None
+
+    def _perm_summary(self, rows, source: str) -> str:
+        """Campos de permissão vistos, sanitizados: é a prova
+        do que a lista/detalhe realmente traz (v31 não logava
+        nada e o erro se repetiu sem pista)."""
+        seen: dict[str, list[str]] = {}
+        for node in self._nodes(rows):
+            for key, value in node.items():
+                if not self._PERM_KEY.search(str(key)):
+                    continue
+                if isinstance(value, dict):
+                    for k2, v2 in value.items():
+                        safe = self._safe_perm_value(k2, v2)
+                        if safe is not None:
+                            seen.setdefault(
+                                f"{key}.{k2}", [])
+                            if safe not in seen[f"{key}.{k2}"] \
+                                    and len(seen[f"{key}.{k2}"]) < 6:
+                                seen[f"{key}.{k2}"].append(safe)
+                    continue
+                safe = self._safe_perm_value(key, value)
+                if safe is not None:
+                    seen.setdefault(str(key), [])
+                    if safe not in seen[str(key)] \
+                            and len(seen[str(key)]) < 6:
+                        seen[str(key)].append(safe)
+        parts = [f"{k}={'/'.join(v)}"
+                 for k, v in sorted(seen.items())]
+        return (f"Campos de permissão em {source}: "
+                + (", ".join(parts)[:520] if parts
+                   else "nenhum campo de permissão visto"))
+
+    def _role_values_from(self, data, target_label: str):
+        """[(valor, campo_origem)] pareados com o rótulo alvo:
+        {role_id:7, role_name:"Revenda"},
+        {permission:{id:7,name:"Revenda"}},
+        {value:5,label:"Revenda"}, {"Revenda":"RESELLER"}.
+        Réplica v32 pegou os falsos: id da LINHA (irmão de
+        role_label) e o nome do campo (role="Revenda") NÃO são
+        valor interno — só irmão de chave-rótulo conta, e id
+        puro só em objeto-opção (name/label + id/value)."""
+        found: list[tuple] = []
+        target = norm(target_label)
+        field_names = {"label", "name", "title", "text",
+                       "value", "code", "key", "id", "role",
+                       "permission", "type", "group", "level",
+                       "profile", "access"}
+        for node in self._nodes(data):
+            for key, value in node.items():
+                if norm(str(key)) == target and isinstance(
+                        value, (str, int)) and \
+                        norm(str(value)) != target:
+                    pair = (value, "role")
+                    if pair not in found:
+                        found.append(pair)
+                if isinstance(value, str) \
+                        and norm(value) == target \
+                        and re.fullmatch(r"[A-Za-z0-9_\-]{2,40}",
+                                         str(key)) \
+                        and norm(str(key)) not in field_names \
+                        and not str(key).lower().endswith(
+                            ("_label", "_name", "_id")):
+                    pair = (str(key), "role")
+                    if pair not in found:
+                        found.append(pair)
+            label_keys = [k for k in self._LABEL_KEYS
+                          if isinstance(node.get(k), str)
+                          and norm(node[k]) == target]
+            if not label_keys:
+                continue
+            option_like = any(k in ("label", "name", "title",
+                                    "text")
+                              for k in label_keys)
+            for key in self._VALUE_KEYS:
+                if key in label_keys or key not in node:
+                    continue
+                if key == "id" and not option_like:
+                    continue  # id da linha, não da permissão
+                value = node[key]
+                if isinstance(value, (str, int)) \
+                        and value not in (None, "") \
+                        and norm(str(value)) != target:
+                    pair = (value, key)
+                    if pair not in found:
+                        found.append(pair)
+        return found
+
+    def _role_from_details(self, rows, target_label: str):
+        """Detalhe de revenda existente (GET conhecido) pode
+        trazer o formulário inteiro com o valor interno."""
+        tried = 0
+        for row in rows or []:
+            if tried >= 3 or not isinstance(row, dict):
+                continue
+            rid = row_id(row)
+            if rid is None:
+                continue
+            tried += 1
+            try:
+                data = self.call("GET", f"/resellers/{rid}")
+            except Exception as exc:
+                self._diag("Detalhe de revenda não abriu pra "
+                           f"aprender a permissão ({type(exc).__name__})")
+                continue
+            self._diag(self._perm_summary(
+                data, "detalhe de revenda existente"))
+            found = self._role_values_from(data, target_label)
+            if found:
+                return found
+        return []
+
+    @staticmethod
+    def _role_from_bundle_text(text: str, target_label: str):
+        """Opções do formulário no bundle: {value:X,label:
+        "Revenda"} em qualquer ordem/chave. Só par no mesmo
+        objeto (janela curta) conta — valor solto não entra."""
+        found: list[tuple] = []
+        if not text:
+            return found
+        label_re = re.compile(
+            r"""(?:label|name|title|text|children)\s*:\s*"""
+            r"""["'`]""" + re.escape(target_label) + r"""["'`]""")
+        value_re = re.compile(
+            r"""(?:value|id|code|key|role|permission|type)"""
+            r"""\s*:\s*(?:["'`]([^"'`]{1,40})["'`]|(\d{1,6}))""")
+        for match in label_re.finditer(text):
+            # "Revenda" dentro de "Revenda Master" não é o alvo.
+            tail = text[match.end():match.end() + 8]
+            if target_label == "Revenda" and \
+                    tail.startswith(" Master"):
+                continue
+            window = text[max(0, match.start() - 260):
+                          match.end() + 260]
+            scored = []
+            for vm in value_re.finditer(window):
+                value = vm.group(1) or vm.group(2)
+                if not value or norm(str(value)) == \
+                        norm(target_label):
+                    continue
+                if " " in str(value) or "/" in str(value):
+                    continue
+                dist = abs(vm.start() - 260)
+                bonus = 0 if re.search(
+                    r"reseller|permission|role", window, re.I) \
+                    else 500
+                scored.append((dist + bonus, value))
+            for _score, value in sorted(scored):
+                pair = (int(value) if str(value).isdigit()
+                        else value, "role")
+                if pair not in found:
+                    found.append(pair)
+                break  # só o par mais próximo do rótulo
+        # Mapa enum: {"Revenda":"RESELLER"} / reverso.
+        for pattern in (
+                r"""["'`]""" + re.escape(target_label) +
+                r"""["'`]\s*:\s*["'`]([A-Za-z0-9_\-]{2,40})["'`]""",
+                r"""["'`]([A-Za-z0-9_\-]{2,40})["'`]\s*:\s*"""
+                r"""["'`]""" + re.escape(target_label) + r"""["'`]"""):
+            for match in re.finditer(pattern, text):
+                pair = (match.group(1), "role")
+                if norm(match.group(1)) != norm(target_label) \
+                        and pair not in found:
+                    found.append(pair)
+        return found[:8]
+
+    def _role_from_bundle(self, target_label: str):
+        if not self._bundle_texts:
+            try:
+                self.discover_routes()
+            except Exception:
+                pass
+        found: list[tuple] = []
+        for text in self._bundle_texts:
+            for pair in self._role_from_bundle_text(
+                    text, target_label):
+                if pair not in found:
+                    found.append(pair)
+        if found:
+            self._diag(
+                f"Permissão {target_label} no formulário do "
+                f"painel = {found[0][0]!r} (opções do bundle)")
+        return found
+
+    def _role_from_option_routes(self, target_label: str):
+        """Rotas de opções que o próprio bundle cita (só GET,
+        só rota do mapa): /roles, /permissions, /options..."""
+        try:
+            routes = self.discover_routes()
+        except Exception:
+            routes = []
+        wanted = {"role", "roles", "permission", "permissions",
+                  "option", "options", "form"}
+        tried = 0
+        for route in routes:
+            clean = route.replace("{id}", "").rstrip("/")
+            segments = {seg.lower() for seg in clean.split("/")
+                        if seg}
+            if not segments & wanted or tried >= 6:
+                continue
+            path = clean
+            if self.base and path.startswith(self.base + "/"):
+                path = path[len(self.base):]
+            elif path.startswith("/api/") and self.base == "/api":
+                path = path[4:]
+            tried += 1
+            try:
+                data = self.call("GET", path)
+            except Exception as exc:
+                self._diag(f"Rota de opções {path} não abriu "
+                           f"({type(exc).__name__})")
+                continue
+            self._diag(self._perm_summary(
+                data, f"rota de opções {path}"))
+            found = self._role_values_from(data, target_label)
+            if found:
+                return found
+        return []
+
+    def _role_attempts(self, target_label: str):
+        """Atualizações conhecidas pra tentar, em ordem:
+        lista -> detalhe -> bundle -> rotas de opções -> rótulo.
+        Cada item é o dict que entra no payload (role + campo
+        de origem quando ele não é role)."""
+        cached = self._role_cache.get(target_label)
+        if cached:
+            return [dict(a) for a in cached]
         rows = getattr(self, "_last_resellers", None)
         if rows is None:
             try:
                 rows = self.list_resellers()
-            except Exception as exc:  # aprender é opcional
+            except Exception as exc:
                 self._diag("Não deu pra aprender a permissão da "
-                           f"lista ({type(exc).__name__}) — "
-                           "tentando o rótulo")
+                           f"lista ({type(exc).__name__})")
                 rows = []
-        for row in rows or []:
-            if not isinstance(row, dict):
-                continue
-            label = row.get("role_label") or row.get("permission_label")
-            if norm(str(label or "")) != norm(target_label):
-                continue
-            for key in ("role", "permission", "role_id",
-                        "permission_id"):
-                value = row.get(key)
-                if value not in (None, "") \
-                        and value not in candidates:
-                    candidates.append(value)
-                    break
-        if target_label not in candidates:
-            candidates.append(target_label)
-        if candidates and candidates[0] != target_label:
+        self._diag(self._perm_summary(
+            rows, "lista de revendas"))
+        pairs = self._role_values_from(rows, target_label)
+        source = "lista de revendas"
+        if not pairs:
+            pairs = self._role_from_details(rows, target_label)
+            source = "detalhe de revenda existente"
+        if not pairs:
+            pairs = self._role_from_bundle(target_label)
+            source = "opções do formulário (bundle)"
+        if not pairs:
+            pairs = self._role_from_option_routes(target_label)
+            source = "rota de opções do painel"
+        attempts: list[dict] = []
+        for value, key in pairs:
+            update = {"role": value}
+            if key not in ("role", "value", "code", "key", "id"):
+                update[key] = value
+            if update not in attempts:
+                attempts.append(update)
+        if attempts:
             self._diag(
                 f"Permissão {target_label} no painel = "
-                f"{candidates[0]!r} (aprendido da lista de revendas)")
-        return candidates
+                f"{attempts[0]['role']!r} (aprendido de {source})")
+            self._role_cache[target_label] = [
+                dict(a) for a in attempts]
+        else:
+            self._diag(
+                f"Valor interno da permissão {target_label} não "
+                "apareceu em lista/detalhe/bundle/opções — "
+                "tentando só o rótulo conhecido, sem chutar")
+        attempts.append({"role": target_label})
+        return attempts
+
+    def _role_candidates(self, target_label: str) -> list:
+        return [a["role"] for a in
+                self._role_attempts(target_label)]
+
+    def _parent_and_country(self, payload: dict) -> None:
+        """Formulário traz Revenda Master já preenchido e País:
+        se as linhas existentes concordam (maioria) num campo
+        de pai/master e num país, manda igual — valor do
+        próprio painel, nunca inventado. Log só o nome do
+        campo, sem o id."""
+        rows = getattr(self, "_last_resellers", None) or []
+        if not rows:
+            return
+        for key in ("master_reseller_id", "parent_reseller_id",
+                    "parent_id", "master_id", "owner_id"):
+            values = [r.get(key) for r in rows
+                      if isinstance(r, dict)
+                      and r.get(key) not in (None, "", 0)]
+            if len(values) >= max(1, len(rows) // 2):
+                top = max(set(values), key=values.count)
+                if values.count(top) >= len(values) * 0.6 \
+                        and key not in payload:
+                    payload[key] = top
+                    self._diag(
+                        f"Campo {key} preenchido como no "
+                        "formulário (valor das revendas "
+                        "existentes)")
+                break
+        countries = [r.get("country") for r in rows
+                     if isinstance(r, dict)
+                     and isinstance(r.get("country"), str)
+                     and r.get("country")]
+        if countries and "country" not in payload:
+            top = max(set(countries), key=countries.count)
+            if countries.count(top) >= len(countries) * 0.6:
+                payload["country"] = top
 
     def create_reseller(self, body: dict) -> dict:
         """Cria revenda com o formulário COMPLETO de uma vez (v30).
@@ -1030,13 +1371,16 @@ class SigmaClient:
         payload.setdefault("force_change_password", True)
         payload.setdefault("must_change_password", True)
         payload.setdefault("role", "Revenda")
-        # v31: troca o rótulo pelo valor real aprendido da lista;
-        # se o painel recusar (400 de permissão / 422 de role),
-        # tenta a próxima representação conhecida na MESMA
-        # tentativa (400/422 = nada criado, seguro reenviar).
-        role_candidates = self._role_candidates(
+        # v31/v32: troca o rótulo pelo valor real aprendido do
+        # painel (lista/detalhe/bundle/opções — v31 só olhava
+        # role_label e caiu no rótulo de novo, 400 repetido);
+        # se recusar (400 de permissão / 422 de role), tenta a
+        # próxima representação conhecida na MESMA tentativa
+        # (400/422 = nada criado, seguro reenviar).
+        role_attempts = self._role_attempts(
             str(payload.get("role") or "Revenda"))
-        payload["role"] = role_candidates[0]
+        payload.update(role_attempts[0])
+        self._parent_and_country(payload)
         payload.setdefault("credits", 10)
         payload.setdefault("name", payload.get("username") or "")
         payload.setdefault("email", "")
@@ -1084,19 +1428,23 @@ class SigmaClient:
             "must_change_password": [1, True],
         }
 
+        role_index = [0]
+
         def next_role() -> bool:
             """Próxima representação conhecida da permissão."""
             current = payload.get("role")
-            start = role_candidates.index(current) + 1 \
-                if current in role_candidates else 0
-            for cand in role_candidates[start:]:
-                if cand == current:
+            while role_index[0] + 1 < len(role_attempts):
+                role_index[0] += 1
+                update = role_attempts[role_index[0]]
+                if update.get("role") == current and \
+                        len(update) == 1:
                     continue
-                payload["role"] = cand
+                payload.update(update)
                 self._diag(
                     "Painel recusou a permissão "
-                    f"{current!r} — tentando {cand!r} "
-                    "(representação conhecida da lista)")
+                    f"{current!r} — tentando "
+                    f"{update.get('role')!r} "
+                    "(representação conhecida do painel)")
                 return True
             return False
 
