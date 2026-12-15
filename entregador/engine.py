@@ -16,7 +16,8 @@ from typing import Callable
 import requests
 
 from .background import LONG_PAUSE, MAX_ATTEMPTS, attempt_wait
-from .errors import DeliveryError, HumanVerificationRequired
+from .errors import (DeliveryError, HumanVerificationRequired,
+                     is_panel_updating)
 from . import __version__
 from .app_rules import format_log_tail
 from .lojinha import Lojinha
@@ -551,6 +552,30 @@ class Engine:
                     self.on_human()
                 break
             except DeliveryError as exc:
+                if is_panel_updating(exc):
+                    # 500 real (v33): painel em manutenção,
+                    # ele mesmo pede 10 minutos. Pausa de
+                    # 10 min sem contar tentativa e sem
+                    # martelar — ao voltar, anti-duplicado
+                    # reaproveita a revenda já criada e o
+                    # saldo é conferido antes de entregar.
+                    self.log(
+                        "Painel sendo atualizado — pausa de "
+                        "10 min, tentando de novo depois "
+                        "sem duplicar nada")
+                    self.state.set_json(f"tentativas:{oid}", {
+                        "n": 0, "next": time.time() + 600,
+                        "last": "painel-atualizando"})
+                    self.state.set_json("notif_estado", {
+                        "erro": True,
+                        "texto": "Painel sendo atualizado — "
+                                 "nova tentativa em 10 min",
+                        "at": int(time.time())})
+                    if self.on_error:
+                        self.on_error(
+                            "Painel sendo atualizado — nova "
+                            "tentativa em 10 min")
+                    continue
                 if exc.step != "cloudflare":
                     self.log(f"Sigma falhou ({exc.step}): {exc}")
                     self._register_failure(oid, name, str(exc)[:90])

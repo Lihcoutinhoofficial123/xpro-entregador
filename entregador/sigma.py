@@ -19,7 +19,8 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 
-from .errors import DeliveryError, HumanVerificationRequired
+from .errors import (DeliveryError, HumanVerificationRequired,
+                     is_panel_updating)
 from .rules import (PANEL, norm, packages_diag_lines,
                     partner_apps_from, row_credits, row_id,
                     verbatim_block)
@@ -1554,8 +1555,30 @@ class SigmaClient:
     _CREDIT_REMOVE = ("remove", "remover", "retirar", "debit",
                       "subtract", "decrease", "decrement",
                       "withdraw", "minus", "deduct")
+    # v34 (log real 2026-12-14 21:18, v33): as candidatas
+    # genéricas /Credits, /credits, /creditos e
+    # /resellers/credit-transactions deram 404, e a fila caiu
+    # em POST /credit-purchase -> 500 "painel sendo
+    # atualizado" — compra de créditos pra si e billing NÃO
+    # são o modal de ajustar a sub-revenda. Compra/billing/
+    # pedido/pagamento nunca entram, mesmo perto de rótulo;
+    # candidata só vale com contexto real do modal
+    # (Saldo Atual/Após Remoção/Adicionar créditos perto),
+    # caminho de revenda, ou corpo com id+tipo do modal.
     _CREDIT_DEAD = ("/resellers/{id}/credits/remove",
-                    "/resellers/{id}/credits/add")
+                    "/resellers/{id}/credits/add",
+                    "/resellers/credit-transactions",
+                    "/subresellers/credit-transactions")
+    _CREDIT_EXCLUDED = {
+        "purchase", "purchases", "buy", "billing", "order",
+        "orders", "checkout", "payment", "payments", "invoice",
+        "invoices", "domain", "domains", "subscription",
+        "subscriptions", "shop", "store", "gateway", "pix",
+        "history", "historico", "transactions", "transaction",
+        "transacoes", "transacao", "report", "relatorio",
+        "logs", "extract", "extrato", "list", "comprar",
+        "compra", "compras", "pagamento", "pagamentos",
+        "pedido", "pedidos", "fatura", "faturas"}
     _CREDIT_LABEL = re.compile(
         r"adicionar\s+cr|remover\s+cr|retirar\s+cr|"
         r"saldo\s+atual|ap[oó]s\s+(?:remo|adi)|"
@@ -1591,10 +1614,12 @@ class SigmaClient:
             return None
         if "reseller-api" in low or "membership" in low:
             return None
-        segments = {s.strip("{}") for s in low.split("/") if s}
-        if segments & {"history", "historico", "transactions",
-                       "transacoes", "report", "relatorio",
-                       "logs", "extract", "extrato", "list"}:
+        # Partes do caminho separadas por / - _ : pega
+        # credit-purchase, credit-transactions, billing/... —
+        # compra/billing/histórico nunca é ajuste de saldo.
+        parts = {p for p in re.split(r"[/\-_]+", low.strip("{}"))
+                 if p}
+        if parts & cls._CREDIT_EXCLUDED:
             return None
         if path in cls._CREDIT_DEAD:
             return None  # 404 real 2026-12-14: rota inventada
@@ -1655,6 +1680,14 @@ class SigmaClient:
                 after)
             if im:
                 id_key = im.group(1)
+            # Contexto real do modal: rótulo específico perto
+            # da chamada (o modal e o fetch moram no mesmo
+            # chunk). Sem isso, caminho de revenda ou corpo
+            # id+tipo também provam que é ajuste, não compra.
+            modal_dist = min(
+                (abs(match.start() - p) for p in labels),
+                default=None)
+            modal = modal_dist is not None and modal_dist < 3000
             score = 60
             low = norm(path)
             if "reseller" in low:
@@ -1667,17 +1700,16 @@ class SigmaClient:
                 score += 6
             if type_key:
                 score += 6
-            if labels:
-                dist = min(abs(match.start() - p) for p in labels)
-                if dist < 800:
-                    score += 18
-                elif dist < 2500:
-                    score += 9
+            if modal:
+                score += 30 if modal_dist < 800 else 18
+            if "reseller" in low and "{id}" in path:
+                score += 12
             cand = {"method": method or "POST", "path": path,
                     "amount_keys": amount_keys,
                     "type_key": type_key,
                     "type_value": type_value, "id_key": id_key,
                     "source": "bundle", "score": score,
+                    "modal": modal and method is not None,
                     "neutral": path_action is None}
             key = (cand["method"], path)
             if key not in found or \
@@ -1703,13 +1735,24 @@ class SigmaClient:
         for text in self._bundle_texts:
             for cand in self._credit_candidates_from_text(
                     text, action):
+                # v34: sem contexto do modal, sem caminho de
+                # revenda e sem corpo id+tipo, é rota genérica
+                # da tela (404 real /credits) ou de compra —
+                # não tenta. Saldo de cliente não é cobaia.
+                if not cand.get("modal") and \
+                        "reseller" not in norm(cand["path"]) and \
+                        not (cand.get("id_key") and
+                             cand.get("type_key")):
+                    continue
                 key = (cand["method"], cand["path"])
                 if key not in by_key or cand["score"] > \
                         by_key[key]["score"]:
                     by_key[key] = cand
         for route in self._routes:
             path = self._normalize_credit_path(route)
-            if not path:
+            if not path or "reseller" not in norm(path):
+                # Mapa sem contexto: só caminho de revenda.
+                # /credits do mapa deu 404 real (v33).
                 continue
             path_action = self._credit_action_of(path)
             if path_action and path_action != action:
@@ -1750,14 +1793,23 @@ class SigmaClient:
         names.sort(key=lambda n: 0 if re.search(
             r"reseller|credit|revenda|subreseller", n, re.I)
             else 1)
+        # v34: o chunk do modal pode ter nome genérico; se os
+        # de revenda não trouxeram rótulo do modal, varre os
+        # demais (só GET, teto de tamanho) atrás dos rótulos.
+        has_label = any(self._CREDIT_LABEL.search(t)
+                        for t in self._bundle_texts)
         fetched = 0
+        attempts = 0
         for name in names:
-            if fetched >= 8:
+            if fetched >= (8 if has_label else 24) or \
+                    attempts >= 24:
                 break
-            if not re.search(r"reseller|credit|revenda|"
-                             r"subreseller", name, re.I):
+            if has_label and not re.search(
+                    r"reseller|credit|revenda|subreseller",
+                    name, re.I):
                 continue
             self._fetched_chunks.add(name)
+            attempts += 1
             try:
                 resp = self._http(
                     "GET", urljoin(f"{PANEL}/", name), timeout=30)
@@ -1885,6 +1937,53 @@ class SigmaClient:
                                     methods.append(alt)
                             body_index -= 1  # mesmo corpo
                             continue
+                        if is_panel_updating(exc):
+                            # Painel em manutenção (500 real
+                            # v33): para tudo, pausa de 10
+                            # min no motor. Tentar outra rota
+                            # agora só martela o painel.
+                            raise DeliveryError(
+                                "painel-atualizando",
+                                "Painel sendo atualizado — "
+                                "tentar de novo em 10 minutos",
+                                status=500)
+                        if exc.status == 500:
+                            # 500 de rota: confere o saldo
+                            # antes de qualquer outra tentativa
+                            # — pode ter aplicado e quebrado na
+                            # resposta. Alvo = pronto; igual =
+                            # nada aplicado, próxima conhecida;
+                            # outro valor = para sem empilhar.
+                            if username and target is not None \
+                                    and current is not None:
+                                fresh = self.find_reseller(
+                                    username)
+                                saldo = row_credits(fresh or {})
+                                if saldo == target:
+                                    self._credit_route_ok[
+                                        action] = (
+                                        method, cand["path"])
+                                    self._diag(
+                                        "Créditos ajustados via "
+                                        f"{method} {cand['path']} "
+                                        "(500 na resposta) — "
+                                        f"saldo conferido: {saldo}")
+                                    return {"ok": True}
+                                if saldo != current:
+                                    raise DeliveryError(
+                                        "saldo-revenda",
+                                        f"Saldo mexeu pra {saldo} "
+                                        f"(esperado {target}) via "
+                                        f"{method} {cand['path']} "
+                                        "— parei sem empilhar "
+                                        "ajuste, NÃO entreguei")
+                            self._diag(
+                                f"Rota de crédito {method} "
+                                f"{cand['path']} -> 500 sem "
+                                "mexer no saldo — próxima "
+                                "conhecida")
+                            methods = []
+                            break
                         if exc.status in (400, 422):
                             # Nada aplicado: adapta campo que
                             # o painel nomeou e tenta o próximo

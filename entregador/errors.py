@@ -15,6 +15,19 @@ class DeliveryError(Exception):
         self.errors = errors or {}
 
 
+def is_panel_updating(exc: Exception) -> bool:
+    """500 real (2026-12-14 21:18, v33): "Este painel está
+    sendo atualizado. Tente novamente em 10 minutos." Não é
+    erro do pedido nem rota errada: é o painel em manutenção.
+    Repetir em 1 min só martela; a pausa certa é 10 min."""
+    if getattr(exc, "step", "") == "painel-atualizando":
+        return True
+    text = str(exc).lower()
+    return getattr(exc, "status", None) == 500 and (
+        "sendo atualizado" in text or "being updated" in text
+        or "panel is updating" in text)
+
+
 class HumanVerificationRequired(DeliveryError):
     """422 do painel: primeiro login exige verificação humana.
 
