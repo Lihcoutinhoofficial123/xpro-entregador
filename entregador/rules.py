@@ -27,8 +27,17 @@ LIST_MONTHS = {"1": 1, "2": 2, "3": 3, "6": 6}
 
 
 def norm(text: str) -> str:
-    """Minúsculo sem acento — comparação de nome/plano sem surpresa."""
-    text = unicodedata.normalize("NFD", text or "")
+    """Minúsculo sem acento — comparação de nome/plano sem surpresa.
+
+    v37: o painel devolve o erro como JSON cru com acento
+    escapado ("cr\\u00e9ditos"); sem decodificar o escape, a
+    busca por "credit" falhava e o retry de mínimo 10 créditos
+    nunca disparava (pedido real travado em 2026-12-15 00:56).
+    """
+    text = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), text or "")
+    text = unicodedata.normalize("NFD", text)
     text = "".join(c for c in text if not unicodedata.combining(c))
     return text.lower().strip()
 

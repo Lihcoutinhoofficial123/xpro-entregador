@@ -10,6 +10,7 @@ Invariantes (cada uma nasceu de um erro real):
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Callable
 
@@ -67,13 +68,8 @@ class Engine:
         if not valid_user(desired):
             raise DeliveryError("revenda-dados", "Usuário derivado inválido")
 
-        existing = None
-        for candidate in (saved_user, desired,
-                          derive_user(order, with_suffix=True)):
-            if candidate and valid_user(candidate):
-                existing = self.sigma.find_reseller(candidate)
-                if existing:
-                    break
+        existing = self._find_existing_reseller(
+            order, saved_user, desired)
         if existing:
             if not password:
                 # Já existe (ex.: pre1 criado antes, saldo 5): redefine
@@ -159,6 +155,79 @@ class Engine:
             self._adjust_once(oid, row, credits)
         return self._result(desired, password, plan, credits,
                             pos_value, reused=False)
+
+    @staticmethod
+    def _phone_key(raw) -> str:
+        digits = re.sub(r"\D", "", str(raw or ""))
+        if len(digits) > 11 and digits.startswith("55"):
+            digits = digits[2:]
+        return digits if len(digits) >= 10 else ""
+
+    def _find_existing_reseller(self, order, saved_user, desired):
+        """Anti-duplicado por identidade (v37).
+
+        Procura a revenda existente por username salvo/desejado/
+        sufixo, e-mail e WhatsApp do pedido — cliente que volta
+        com e-mail diferente mas mesmo username, ou username
+        diferente mas mesmo e-mail, reaproveita a MESMA conta,
+        nunca duplica identidade. Segurança: conta existente
+        cujo e-mail cadastrado é outro (e não é a salva deste
+        pedido) NÃO é entregue nem tem senha redefinida — pode
+        ser conta de outra pessoa com username tomado; para com
+        erro claro pra resolução manual. Linha sem e-mail
+        cadastrado reaproveita (nada prova ser de outro).
+        """
+        rows = [r for r in self.sigma.list_resellers()
+                if isinstance(r, dict) and r.get("username")]
+        usernames = {norm(u) for u in (
+            saved_user, desired,
+            derive_user(order, with_suffix=True))
+            if u and valid_user(u)}
+        email = norm(str(order.get("email") or ""))
+        phone = self._phone_key(order.get("phone")
+                                or order.get("whatsapp"))
+        matched: dict[str, dict] = {}
+        how: dict[str, set] = {}
+        for row in rows:
+            key = norm(str(row.get("username")))
+            hits = set()
+            if key in usernames:
+                hits.add("username")
+            if email and norm(str(row.get("email") or "")) == email:
+                hits.add("email")
+            if phone and phone == self._phone_key(
+                    row.get("whatsapp") or row.get("phone")):
+                hits.add("whatsapp")
+            if hits:
+                matched[key] = row
+                how[key] = hits
+        if not matched:
+            return None
+        if saved_user and norm(saved_user) in matched:
+            # Criada/redefinida por este pedido antes: é dele.
+            return matched[norm(saved_user)]
+        if len(matched) > 1:
+            raise DeliveryError(
+                "revenda-identidade",
+                "Identidade ambígua no painel (username/e-mail/"
+                "WhatsApp apontam pra contas diferentes) — NÃO "
+                "entreguei nem criei outra; conferir manual")
+        row = next(iter(matched.values()))
+        row_email = norm(str(row.get("email") or ""))
+        if row_email and email and row_email != email:
+            raise DeliveryError(
+                "revenda-identidade",
+                f"Username {row.get('username')} já existe no "
+                "painel com outro e-mail cadastrado — NÃO "
+                "entreguei conta que pode ser de outra pessoa; "
+                "conferir manual")
+        hits = how[norm(str(row.get("username")))]
+        if "username" not in hits:
+            self.log(
+                f"Revenda existente achada por "
+                f"{'/'.join(sorted(hits))} — reaproveitando "
+                f"{row.get('username')}, sem duplicar identidade")
+        return row
 
     def _adjust_once(self, oid: str, row: dict, target: int) -> None:
         marker = f"revenda-ajustado:{oid}"

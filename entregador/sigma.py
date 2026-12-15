@@ -49,7 +49,8 @@ def fields_from_422(exc: DeliveryError) -> list[str]:
         name = str(field).split(".")[0].strip()
         if name and name not in fields:
             fields.append(name)
-    text = str(exc)
+    # norm decodifica acento escapado do JSON cru (v37).
+    text = norm(str(exc))
     patterns = (
         r"campo\s+([a-z_][a-z0-9_]*)",
         r"([a-z_][a-z0-9_]*)\s+field\s+is\s+required",
@@ -1511,6 +1512,15 @@ class SigmaClient:
 
         last = None
         for _round in range(12):
+            # v37: payload da criação no log (sem senha/e-mail) —
+            # se o painel recusar, dá pra diagnosticar de
+            # primeira o que foi enviado (username/créditos/role).
+            self._diag(
+                "Criando revenda "
+                f"{payload.get('username')} com "
+                f"{payload.get('credits')} créditos, role="
+                f"{payload.get('role')!r}, campos="
+                + ",".join(sorted(payload)))
             try:
                 return self.call("POST", "/resellers", payload)
             except DeliveryError as exc:
@@ -1533,7 +1543,8 @@ class SigmaClient:
                         isinstance(payload.get("credits"),
                                    (int, float)) and \
                         payload["credits"] < 10 and \
-                        "credit" in norm(str(exc)):
+                        ("credit" in norm(str(exc))
+                         or "menos de 10" in norm(str(exc))):
                     payload["credits"] = 10
                     self._diag(
                         "Painel exige mínimo 10 créditos na "
