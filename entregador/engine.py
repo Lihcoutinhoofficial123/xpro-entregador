@@ -20,7 +20,7 @@ from .errors import DeliveryError, HumanVerificationRequired
 from . import __version__
 from .app_rules import format_log_tail
 from .lojinha import Lojinha
-from .rules import (LIST_MONTHS, MIN_CREATE_CREDITS, PANEL, POS_VALUE,
+from .rules import (LIST_MONTHS, PANEL, POS_VALUE,
                     PRE_CREDITS, POS_INITIAL_CREDITS, choose_package,
                     derive_user, format_customer_block, next_due_day3,
                     block_is_complete, norm, package_diag,
@@ -111,7 +111,13 @@ class Engine:
             "password_confirmation": password,
             "force_password_change": True,
             "role": "Revenda Master" if credits > 50 else "Revenda",
-            "credits": max(credits, MIN_CREATE_CREDITS) if credits
+            # v33: créditos EXATOS do pacote já na criação. O
+            # mínimo 10 é do formulário da tela; se a API também
+            # exigir (422/400 de credits), create_reseller sobe
+            # pra 10 e o ajuste remove o excedente conferindo o
+            # saldo — sem depender da rota de remover quando a
+            # API aceita o pacote direto (pre1 = 5).
+            "credits": credits if credits
                        else POS_INITIAL_CREDITS,
             "name": order.get("name") or order.get("username") or desired,
             "email": order.get("email") or "",
@@ -161,13 +167,30 @@ class Engine:
         if saldo is None:
             row = self.sigma.find_reseller(str(row.get("username"))) or row
             saldo = row_credits(row)
-        if saldo is None or row_id(row) is None:
+        if saldo is None:
             raise DeliveryError("saldo-revenda",
                                 "Saldo não conferido — NÃO entreguei")
+        username = str(row.get("username") or "")
+        if saldo == target:
+            # Já certo (ex.: ajuste feito numa tentativa
+            # anterior): entrega direto, sem mexer de novo —
+            # nem precisa do id da linha pra isso.
+            self.log(f"Saldo já está {target} créditos — "
+                     "sem ajuste, entregando")
+            self.state.set(marker, str(target))
+            return
+        if row_id(row) is None:
+            raise DeliveryError("saldo-revenda",
+                                "Revenda sem id pra ajustar — "
+                                "NÃO entreguei")
         if saldo > target:
-            self.sigma.remove_credits(row_id(row), saldo - target)
+            self.sigma.remove_credits(
+                row_id(row), saldo - target, username=username,
+                current=saldo, target=target)
         elif saldo < target:
-            self.sigma.add_credits(row_id(row), target - saldo)
+            self.sigma.add_credits(
+                row_id(row), target - saldo, username=username,
+                current=saldo, target=target)
         fresh = self.sigma.find_reseller(str(row.get("username")))
         if row_credits(fresh or {}) != target:
             raise DeliveryError(

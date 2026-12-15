@@ -52,7 +52,7 @@ class FakeSigma(SigmaClient):
             return dict(self.row)
         return None
 
-    def remove_credits(self, rid, credits):
+    def remove_credits(self, rid, credits, **kw):
         self.row["credits"] -= credits
         return {"ok": True}
 

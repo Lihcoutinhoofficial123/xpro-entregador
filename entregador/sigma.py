@@ -95,6 +95,10 @@ class SigmaClient:
     # permissão) quando a lista não traz o valor interno.
     _bundle_texts: list = field(default_factory=list)
     _role_cache: dict = field(default_factory=dict)
+    # v33: rota de créditos provada (saldo conferido) e chunks
+    # preguiçosos já baixados na caça à rota do modal.
+    _credit_route_ok: dict = field(default_factory=dict)
+    _fetched_chunks: set = field(default_factory=set)
 
     # --- cookies ---
     def export_cookies(self) -> dict:
@@ -1464,6 +1468,21 @@ class SigmaClient:
                     if next_role():
                         continue
                     raise
+                # v33: criação vai com créditos exatos do
+                # pacote; se a API também exige o mínimo 10 do
+                # formulário, sobe pra 10 e o motor remove o
+                # excedente depois (saldo conferido).
+                if exc.status in (400, 422) and \
+                        isinstance(payload.get("credits"),
+                                   (int, float)) and \
+                        payload["credits"] < 10 and \
+                        "credit" in norm(str(exc)):
+                    payload["credits"] = 10
+                    self._diag(
+                        "Painel exige mínimo 10 créditos na "
+                        "criação — criando com 10 e removendo o "
+                        "excedente depois")
+                    continue
                 if exc.status != 422:
                     raise
                 fields = fields_from_422(exc)
@@ -1509,13 +1528,444 @@ class SigmaClient:
                     raise
         raise last
 
-    def remove_credits(self, rid: Any, credits: int):
-        return self.call("POST", f"/resellers/{rid}/credits/remove",
-                         {"credits": credits})
+    # --- v33: rota de créditos aprendida do painel ---
+    # Erro real (2026-12-14 20:55, v32 no aparelho): permissão
+    # destravou (role=reseller), revenda criada com 10 créditos,
+    # mas POST /api/resellers/{id}/credits/remove -> 404 "The
+    # route ... could not be found" e o pre1 ficou na fila sem
+    # e-mails. Essa rota foi INVENTADA nas primeiras versões e
+    # nunca tinha sido provada (criação nova nunca tinha passado
+    # até a v32). O modal real é um só — "Adicionar créditos"
+    # com tipo Remover, prévia Saldo Atual/Após Remoção (código
+    # da automação de tela antiga) — e o mapa do bundle cita
+    # /credits. Agora a rota se aprende do que o próprio painel
+    # mostra: literais de caminho com "credit" no bundle (com
+    # método/corpo do contexto e proximidade dos rótulos do
+    # modal), rotas do mapa e chunks preguiçosos de revenda.
+    # Rota do sentido oposto, histórico/relatório e as duas
+    # inventadas que deram 404 real nunca entram. 404/405/422/
+    # 400 = nada aplicado, seguro tentar a próxima conhecida;
+    # 2xx só vale com saldo conferido na lista (igual ao alvo);
+    # saldo mexeu pra outro valor = para na hora, nunca empilha
+    # ajuste em cima de ajuste.
+    _CREDIT_ADD = ("add", "adicionar", "deposit", "recharge",
+                   "recarregar", "topup", "top-up", "increase",
+                   "increment", "plus")
+    _CREDIT_REMOVE = ("remove", "remover", "retirar", "debit",
+                      "subtract", "decrease", "decrement",
+                      "withdraw", "minus", "deduct")
+    _CREDIT_DEAD = ("/resellers/{id}/credits/remove",
+                    "/resellers/{id}/credits/add")
+    _CREDIT_LABEL = re.compile(
+        r"adicionar\s+cr|remover\s+cr|retirar\s+cr|"
+        r"saldo\s+atual|ap[oó]s\s+(?:remo|adi)|"
+        r"add\s+credits|remove\s+credits", re.I)
 
-    def add_credits(self, rid: Any, credits: int):
-        return self.call("POST", f"/resellers/{rid}/credits/add",
-                         {"credits": credits})
+    @classmethod
+    def _credit_action_of(cls, path: str) -> str | None:
+        low = norm(path)
+        if any(w in low for w in cls._CREDIT_REMOVE):
+            return "remove"
+        if any(w in low for w in cls._CREDIT_ADD):
+            return "add"
+        return None
+
+    @classmethod
+    def _normalize_credit_path(cls, raw: str) -> str | None:
+        path = (raw or "").strip().split("?")[0].split("#")[0]
+        path = re.sub(r"\$\{[^}]*\}", "{id}", path)
+        path = re.sub(r":(?:id|reseller\w*|user\w*)", "{id}", path)
+        path = re.sub(r"\{(?:reseller\w*|user\w*|uuid)\}",
+                      "{id}", path)
+        if path.startswith(PANEL):
+            path = path[len(PANEL):]
+        if "://" in path or " " in path or "\\" in path:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9_./{}@\-]+", path):
+            return None
+        if not path.startswith("/"):
+            path = "/" + path
+        path = re.sub(r"/+", "/", path).rstrip("/") or "/"
+        low = norm(path)
+        if "credit" not in low and "credito" not in low:
+            return None
+        if "reseller-api" in low or "membership" in low:
+            return None
+        segments = {s.strip("{}") for s in low.split("/") if s}
+        if segments & {"history", "historico", "transactions",
+                       "transacoes", "report", "relatorio",
+                       "logs", "extract", "extrato", "list"}:
+            return None
+        if path in cls._CREDIT_DEAD:
+            return None  # 404 real 2026-12-14: rota inventada
+        if path.endswith((".js", ".css", ".png", ".svg")):
+            return None
+        return path
+
+    @classmethod
+    def _credit_candidates_from_text(cls, text: str,
+                                     action: str) -> list[dict]:
+        found: dict[tuple, dict] = {}
+        if not text:
+            return []
+        labels = [m.start() for m in
+                  cls._CREDIT_LABEL.finditer(text)]
+        for match in re.finditer(r"""["'`]([^"'`\\\n]{2,140})["'`]""",
+                                 text):
+            raw = match.group(1)
+            if "credit" not in norm(raw) and \
+                    "credito" not in norm(raw):
+                continue
+            if "/" not in raw and norm(raw) not in (
+                    "credits", "credit", "creditos", "credito"):
+                continue
+            path = cls._normalize_credit_path(raw)
+            if not path:
+                continue
+            path_action = cls._credit_action_of(path)
+            if path_action and path_action != action:
+                continue  # sentido oposto nunca entra
+            before = text[max(0, match.start() - 240):match.start()]
+            after = text[match.end():match.end() + 520]
+            method = None
+            mm = list(re.finditer(
+                r"\.(post|put|patch)\s*\(\s*$", before, re.I))
+            if mm:
+                method = mm[-1].group(1).upper()
+            else:
+                mm = list(re.finditer(
+                    r"""method\s*:\s*["'](POST|PUT|PATCH)["']""",
+                    before + after[:200], re.I))
+                if mm:
+                    method = mm[-1].group(1).upper()
+            amount_keys = []
+            for key in ("credits", "amount", "quantity", "qty",
+                        "value"):
+                if re.search(rf"\b{key}\s*:", after):
+                    amount_keys.append(key)
+            type_key = type_value = None
+            tm = re.search(
+                r"""\b(type|action|operation|mode)\s*:\s*"""
+                r"""["'`]([A-Za-z_\-]{2,24})["'`]""", after)
+            if tm:
+                type_key, type_value = tm.group(1), tm.group(2)
+            id_key = None
+            im = re.search(
+                r"\b(reseller_id|resellerId|user_id|userId)\s*:",
+                after)
+            if im:
+                id_key = im.group(1)
+            score = 60
+            low = norm(path)
+            if "reseller" in low:
+                score += 25
+            if path_action == action:
+                score += 15
+            if method:
+                score += 8
+            if amount_keys:
+                score += 6
+            if type_key:
+                score += 6
+            if labels:
+                dist = min(abs(match.start() - p) for p in labels)
+                if dist < 800:
+                    score += 18
+                elif dist < 2500:
+                    score += 9
+            cand = {"method": method or "POST", "path": path,
+                    "amount_keys": amount_keys,
+                    "type_key": type_key,
+                    "type_value": type_value, "id_key": id_key,
+                    "source": "bundle", "score": score,
+                    "neutral": path_action is None}
+            key = (cand["method"], path)
+            if key not in found or \
+                    score > found[key]["score"]:
+                found[key] = cand
+        return list(found.values())
+
+    def _credit_candidates(self, action: str) -> list[dict]:
+        if not self._bundle_texts:
+            try:
+                self.discover_routes()
+            except Exception:
+                pass
+        by_key: dict[tuple, dict] = {}
+        ok = self._credit_route_ok.get(action)
+        if ok:
+            by_key[ok] = {"method": ok[0], "path": ok[1],
+                          "amount_keys": [], "type_key": None,
+                          "type_value": None, "id_key": None,
+                          "source": "provada", "score": 999,
+                          "neutral": self._credit_action_of(
+                              ok[1]) is None}
+        for text in self._bundle_texts:
+            for cand in self._credit_candidates_from_text(
+                    text, action):
+                key = (cand["method"], cand["path"])
+                if key not in by_key or cand["score"] > \
+                        by_key[key]["score"]:
+                    by_key[key] = cand
+        for route in self._routes:
+            path = self._normalize_credit_path(route)
+            if not path:
+                continue
+            path_action = self._credit_action_of(path)
+            if path_action and path_action != action:
+                continue
+            key = ("POST", path)
+            if key not in by_key:
+                by_key[key] = {
+                    "method": "POST", "path": path,
+                    "amount_keys": [], "type_key": None,
+                    "type_value": None, "id_key": None,
+                    "source": "mapa", "score": 55,
+                    "neutral": path_action is None}
+        # Base provada sai do caminho: call() remonta com ela.
+        out = []
+        for cand in by_key.values():
+            cand = dict(cand)
+            if self.base and cand["path"].startswith(
+                    self.base + "/"):
+                cand["path"] = cand["path"][len(self.base):]
+            elif cand["path"].startswith("/api/") and \
+                    self.base == "/api":
+                cand["path"] = cand["path"][4:]
+            out.append(cand)
+        out.sort(key=lambda c: -c["score"])
+        return out[:8]
+
+    def _fetch_credit_chunks(self) -> int:
+        """Chunk preguiçoso da tela de revendas pode não ter
+        sido baixado na descoberta (fila de 24): baixa os que o
+        bundle cita com nome de revenda/crédito, só GET."""
+        names: list[str] = []
+        for text in self._bundle_texts:
+            for name in re.findall(
+                    r"assets/[A-Za-z0-9_.\-]+\.js", text or ""):
+                if name not in names and \
+                        name not in self._fetched_chunks:
+                    names.append(name)
+        names.sort(key=lambda n: 0 if re.search(
+            r"reseller|credit|revenda|subreseller", n, re.I)
+            else 1)
+        fetched = 0
+        for name in names:
+            if fetched >= 8:
+                break
+            if not re.search(r"reseller|credit|revenda|"
+                             r"subreseller", name, re.I):
+                continue
+            self._fetched_chunks.add(name)
+            try:
+                resp = self._http(
+                    "GET", urljoin(f"{PANEL}/", name), timeout=30)
+            except Exception:
+                continue
+            text = getattr(resp, "text", "") or ""
+            if text and "credit" in norm(text) and \
+                    sum(len(t) for t in self._bundle_texts) \
+                    < 16_000_000:
+                self._bundle_texts.append(text)
+                fetched += 1
+        if fetched:
+            self._diag(f"Chunks de revenda/crédito baixados "
+                       f"pra achar a rota: {fetched}")
+        return fetched
+
+    @staticmethod
+    def _credit_bodies(cand: dict, rid: Any, amount: int,
+                       action: str) -> list[dict]:
+        amount_keys = cand.get("amount_keys") or ["credits"]
+        id_in_path = "{id}" in cand["path"]
+        id_keys = [cand["id_key"]] if cand.get("id_key") else \
+            ["reseller_id", "id", "user_id"]
+        type_values = {
+            "remove": ["remove", "REMOVE", "remover", "debit",
+                       "subtract", "decrease"],
+            "add": ["add", "ADD", "adicionar", "deposit",
+                    "recharge", "increase"],
+        }[action]
+        bodies: list[dict] = []
+
+        def push(body: dict) -> None:
+            if body not in bodies and len(bodies) < 12:
+                bodies.append(body)
+
+        for amount_key in amount_keys[:2]:
+            base = {amount_key: amount}
+            if not id_in_path:
+                base[id_keys[0]] = rid
+            if cand.get("type_key") and cand.get("type_value"):
+                # Valor que o bundle mostra manda, se for do
+                # sentido certo (ou neutro no contexto).
+                value = str(cand["type_value"])
+                if norm(value) in type_values or \
+                        SigmaClient._credit_action_of(
+                            "/" + value) in (None, action):
+                    push({**base, cand["type_key"]: value})
+            if cand.get("neutral"):
+                type_keys = [cand["type_key"]] if \
+                    cand.get("type_key") else \
+                    ["type", "action", "operation"]
+                for type_key in type_keys:
+                    for value in type_values:
+                        push({**base, type_key: value})
+            else:
+                push(dict(base))
+            if not id_in_path:
+                for id_key in id_keys[1:]:
+                    alt = dict(base)
+                    alt.pop(id_keys[0], None)
+                    alt[id_key] = rid
+                    if cand.get("neutral"):
+                        push({**alt, "type": type_values[0]})
+                    else:
+                        push(alt)
+        return bodies
+
+    def _adjust_credits(self, action: str, rid: Any,
+                        amount: int, username: str | None = None,
+                        current: int | None = None,
+                        target: int | None = None):
+        if amount <= 0:
+            raise DeliveryError("saldo-revenda",
+                                "Ajuste de créditos inválido")
+        tried: set[tuple] = set()
+        last = None
+        for phase in range(2):
+            candidates = [c for c in
+                          self._credit_candidates(action)
+                          if (c["method"], c["path"]) not in tried]
+            if phase == 0:
+                labels = sum(len(self._CREDIT_LABEL.findall(t))
+                             for t in self._bundle_texts)
+                self._diag(
+                    "Rotas de crédito no painel (bundle/mapa): "
+                    + (", ".join(f"{c['method']} {c['path']}"
+                                 for c in candidates)
+                       if candidates else "nenhuma")
+                    + f" (rótulos do modal no bundle: {labels})")
+            if not candidates:
+                if phase == 0 and self._fetch_credit_chunks():
+                    continue
+                break
+            for cand in candidates:
+                tried.add((cand["method"], cand["path"]))
+                path = cand["path"].replace("{id}", str(rid))
+                methods = [cand["method"]]
+                bodies = self._credit_bodies(
+                    cand, rid, amount, action)
+                body_index = 0
+                while methods and body_index < len(bodies):
+                    method = methods[0]
+                    body = bodies[body_index]
+                    body_index += 1
+                    try:
+                        result = self.call(method, path, body)
+                    except DeliveryError as exc:
+                        last = exc
+                        if exc.step in ("sessao-expirada",
+                                        "api-rate", "cloudflare"):
+                            raise
+                        if exc.status == 404:
+                            self._diag(
+                                f"Rota de crédito {method} "
+                                f"{cand['path']} -> 404 "
+                                "(não existe) — próxima "
+                                "conhecida")
+                            methods = []
+                            break
+                        if exc.status == 405:
+                            methods.pop(0)
+                            for alt in ("PUT", "PATCH", "POST"):
+                                if alt != method and \
+                                        alt not in methods:
+                                    methods.append(alt)
+                            body_index -= 1  # mesmo corpo
+                            continue
+                        if exc.status in (400, 422):
+                            # Nada aplicado: adapta campo que
+                            # o painel nomeou e tenta o próximo
+                            # corpo conhecido da mesma rota.
+                            for field in fields_from_422(exc):
+                                field = str(field).split(".")[0]
+                                if field in ("credits", "amount",
+                                             "quantity", "qty",
+                                             "value") and \
+                                        field not in body:
+                                    novo = {field: amount}
+                                    novo.update(
+                                        {k: v for k, v in
+                                         body.items()
+                                         if k not in (
+                                             "credits", "amount",
+                                             "quantity", "qty",
+                                             "value")})
+                                    if novo not in bodies:
+                                        bodies.insert(
+                                            body_index, novo)
+                                if field in ("reseller_id", "id",
+                                             "user_id") and \
+                                        field not in body:
+                                    novo = {**body, field: rid}
+                                    if novo not in bodies:
+                                        bodies.insert(
+                                            body_index, novo)
+                            continue
+                        raise
+                    # 2xx só vale com saldo conferido na lista.
+                    if not username or target is None or \
+                            current is None:
+                        return result
+                    fresh = self.find_reseller(username)
+                    saldo = row_credits(fresh or {})
+                    if saldo == target:
+                        self._credit_route_ok[action] = (
+                            method, cand["path"])
+                        self._diag(
+                            f"Créditos ajustados via {method} "
+                            f"{cand['path']} ({cand['source']}) "
+                            f"— saldo conferido: {saldo}")
+                        return result
+                    if saldo == current:
+                        self._diag(
+                            f"Rota {method} {cand['path']} "
+                            "respondeu mas não mexeu no saldo "
+                            f"({saldo}) — tentando próximo "
+                            "corpo/rota conhecida")
+                        continue
+                    raise DeliveryError(
+                        "saldo-revenda",
+                        f"Saldo mexeu pra {saldo} (esperado "
+                        f"{target}) via {method} "
+                        f"{cand['path']} — parei sem empilhar "
+                        "ajuste, NÃO entreguei")
+            if phase == 0 and self._fetch_credit_chunks():
+                continue
+            break
+        if last is not None and last.status not in (404, 405):
+            raise last
+        raise DeliveryError(
+            "saldo-revenda",
+            "Rota de créditos do painel não abriu em nenhuma "
+            "candidata do bundle/mapa — NÃO chutei rota "
+            "destrutiva, saldo intacto, NÃO entreguei")
+
+    def remove_credits(self, rid: Any, credits: int,
+                       username: str | None = None,
+                       current: int | None = None,
+                       target: int | None = None):
+        return self._adjust_credits(
+            "remove", rid, credits, username, current, target)
+
+    def add_credits(self, rid: Any, credits: int,
+                    username: str | None = None,
+                    current: int | None = None,
+                    target: int | None = None):
+        return self._adjust_credits(
+            "add", rid, credits, username, current, target)
 
     @staticmethod
     def _nested_rows(server: dict, key: str) -> list[dict]:

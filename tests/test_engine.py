@@ -35,13 +35,13 @@ class FakeSigma(SigmaClient):
         self.rows.append(row)
         return {"data": dict(row)}
 
-    def remove_credits(self, rid, credits):
+    def remove_credits(self, rid, credits, **kw):
         self.removed.append(credits)
         for r in self.rows:
             if r["id"] == rid:
                 r["credits"] -= credits
 
-    def add_credits(self, rid, credits):
+    def add_credits(self, rid, credits, **kw):
         for r in self.rows:
             if r["id"] == rid:
                 r["credits"] += credits
