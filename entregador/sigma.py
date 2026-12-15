@@ -33,6 +33,36 @@ _IDENTITY_ROUTES = ("/api/user", "/api/me", "/api/auth/me")
 _SESSION_ROUTES = ("/api/dashboard", "/api/reseller-api/v1/me/webhooks")
 
 
+def fields_from_422(exc: DeliveryError) -> list[str]:
+    """Campos exigidos num 422 — com ou sem dicionário `errors`.
+
+    Erro real (2026-12-14, criação de revenda): o painel respondeu
+    SÓ {"message": "É obrigatória a indicação de um valor para o
+    campo status."}, sem `errors`. A adaptação da v29 exigia
+    `exc.errors` e nunca dispararia pro próximo campo. Aqui o
+    campo sai também da mensagem (PT/EN), pra completar e
+    reenviar na mesma tentativa.
+    """
+    fields: list[str] = []
+    for field in (exc.errors or {}):
+        name = str(field).split(".")[0].strip()
+        if name and name not in fields:
+            fields.append(name)
+    text = str(exc)
+    patterns = (
+        r"campo\s+([a-z_][a-z0-9_]*)",
+        r"([a-z_][a-z0-9_]*)\s+field\s+is\s+required",
+        r"field\s+([a-z_][a-z0-9_]*)",
+        r"([a-z_][a-z0-9_]*)\s+is\s+required",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, re.I):
+            name = match.group(1).lower()
+            if name not in fields and name not in ("field", "campo"):
+                fields.append(name)
+    return fields
+
+
 @dataclass
 class SigmaClient:
     email: str = ""
@@ -705,6 +735,15 @@ class SigmaClient:
                             field_errors = data_err["errors"]
                     except Exception:
                         pass
+                    if resp.status_code == 422 and not field_errors:
+                        # 422 só com mensagem (real: "...para o
+                        # campo status."): extrai o campo pra
+                        # adaptação completar na mesma tentativa.
+                        probe = DeliveryError(
+                            "api", resp.text[:300], status=422)
+                        field_errors = {
+                            f: ["obrigatório"]
+                            for f in fields_from_422(probe)}
                     raise DeliveryError(
                         "api", f"Painel {method} {base}{path} -> "
                                f"{resp.status_code}: {resp.text[:300]}",
@@ -864,10 +903,10 @@ class SigmaClient:
                         raise
                     if exc.status in (404, 405):
                         break  # método errado: tenta o próximo
-                    if exc.status != 422 or not exc.errors:
+                    if exc.status != 422 or not fields_from_422(exc):
                         break
                     added = False
-                    for field in exc.errors:
+                    for field in fields_from_422(exc):
                         field = str(field).split(".")[0]
                         if field == "credits" and \
                                 isinstance(body.get("credits"), (int, float)) \
@@ -888,7 +927,7 @@ class SigmaClient:
                         break
                     self._diag(
                         "Painel pediu campo(s) "
-                        + ", ".join(sorted(exc.errors))
+                        + ", ".join(sorted(fields_from_422(exc)))
                         + f" no {method} da revenda — reenviando com "
                           "os valores existentes")
             # 422 sem campo novo pra completar: PUT repetiria o erro.
@@ -906,18 +945,23 @@ class SigmaClient:
         return None
 
     def create_reseller(self, body: dict) -> dict:
-        """Cria revenda adaptando ao 422 do painel (v29).
+        """Cria revenda com o formulário COMPLETO de uma vez (v30).
 
-        Erro real no aparelho (2026-12-14 19:44, pré-pago novo):
-        POST /api/resellers -> 422 "É obrigatória a indicação de
-        um valor para o campo status" — a criação ia sem status
-        e sem adaptação, então nada era criado, nada entregue e
-        nenhum e-mail saía. Agora status/confirmação/forçar troca
-        vão desde o início e, se o painel exigir outro campo,
-        completa com valor conhecido e reenvia na mesma
-        tentativa (422 = nada criado, seguro reenviar), igual ao
-        reset provado na v11 e à criação de cliente. Campo sem
-        valor conhecido para e loga — nunca chuta.
+        Erro real (2026-12-14 19:44): POST /api/resellers -> 422
+        "É obrigatória a indicação de um valor para o campo
+        status" — só mensagem, sem dicionário `errors`. A v29
+        mandou status, mas (a) a adaptação exigia `errors` e não
+        dispararia pro próximo campo, e (b) nem chegou a tentar:
+        herdou a pausa de tentativas do erro da v28 (corrigido
+        no motor: versão nova zera a pausa). Agora todos os
+        campos conhecidos do formulário vão desde o início
+        (status, confirmação, forçar troca, permissão, créditos,
+        nome/e-mail/WhatsApp/telegram, servidores em branco,
+        mensalista desmarcado no pré-pago, observação) e qualquer
+        422 de campo conhecido — com `errors` ou só mensagem —
+        completa/troca a representação e reenvia na mesma
+        tentativa (422 = nada criado, seguro reenviar). Campo
+        sem valor conhecido para e loga — nunca chuta.
         """
         payload = dict(body)
         payload.setdefault("status", "ACTIVE")
@@ -927,6 +971,20 @@ class SigmaClient:
         payload.setdefault("force_password_change", True)
         payload.setdefault("force_change_password", True)
         payload.setdefault("must_change_password", True)
+        payload.setdefault("role", "Revenda")
+        payload.setdefault("credits", 10)
+        payload.setdefault("name", payload.get("username") or "")
+        payload.setdefault("email", "")
+        payload.setdefault("whatsapp", "")
+        payload.setdefault("telegram", "")
+        payload.setdefault("note", "")
+        # Servidores: não mexer (pré-pago) / em branco
+        # (mensalista) — vai vazio, igual ao formulário.
+        payload.setdefault("servers", [])
+        # Mensalista desmarcado no pré-pago; no pós o motor já
+        # manda YES + os campos membership_*.
+        payload.setdefault("membership_active", "NO")
+        payload.setdefault("disable_after_days_without_recharge", 0)
 
         def fill(field: str):
             known = {
@@ -937,6 +995,7 @@ class SigmaClient:
                 "email": payload.get("email") or "",
                 "whatsapp": payload.get("whatsapp") or "",
                 "telegram": "", "note": payload.get("note") or "",
+                "servers": [], "server": [], "server_ids": [],
                 "membership_active": payload.get(
                     "membership_active") or "NO",
                 "disable_after_days_without_recharge": 0,
@@ -947,8 +1006,21 @@ class SigmaClient:
             }
             return known.get(field)
 
+        # Representação alternativa se o campo já foi e o painel
+        # recusou mesmo assim (ex.: espera booleano, não "NO").
+        alternates = {
+            "servers": ["", []],
+            "server": ["", []],
+            "server_ids": ["", []],
+            "membership_active": [False, True, "NO", "YES"],
+            "status": [1, "ACTIVE", True],
+            "force_password_change": [1, True],
+            "force_change_password": [1, True],
+            "must_change_password": [1, True],
+        }
+
         last = None
-        for _round in range(8):
+        for _round in range(10):
             try:
                 return self.call("POST", "/resellers", payload)
             except DeliveryError as exc:
@@ -956,11 +1028,13 @@ class SigmaClient:
                 if exc.step in ("sessao-expirada", "api-rate",
                                 "cloudflare"):
                     raise
-                if exc.status != 422 or not exc.errors:
+                if exc.status != 422:
+                    raise
+                fields = fields_from_422(exc)
+                if not fields:
                     raise
                 added = False
-                for field in exc.errors:
-                    field = str(field).split(".")[0]
+                for field in fields:
                     if field == "credits" and isinstance(
                             payload.get("credits"), (int, float)) \
                             and payload["credits"] < 10:
@@ -969,16 +1043,26 @@ class SigmaClient:
                         payload["credits"] = 10
                         added = True
                         continue
-                    if field in payload:
+                    if field not in payload:
+                        value = fill(field)
+                        if value is None:
+                            continue
+                        payload[field] = value
+                        added = True
                         continue
-                    value = fill(field)
-                    if value is None:
-                        continue
-                    payload[field] = value
-                    added = True
+                    # Já foi e recusou: tenta a outra
+                    # representação conhecida, uma por rodada.
+                    for alt in alternates.get(field, []):
+                        if alt != payload[field] and not (
+                                isinstance(alt, bool)
+                                and isinstance(payload[field], bool)
+                                and alt == payload[field]):
+                            payload[field] = alt
+                            added = True
+                            break
                 self._diag(
                     "Painel pediu campo(s) "
-                    + ", ".join(sorted(exc.errors))
+                    + ", ".join(sorted(fields))
                     + " na criação da revenda"
                     + (" — reenviando com os valores conhecidos"
                        if added else " — sem valor conhecido, parei"))
@@ -1141,10 +1225,10 @@ class SigmaClient:
             try:
                 return self.call("POST", path, payload)
             except DeliveryError as exc:
-                if exc.status != 422 or not exc.errors:
+                if exc.status != 422 or not fields_from_422(exc):
                     raise
                 changed = False
-                for field in exc.errors:
+                for field in fields_from_422(exc):
                     field = str(field).split(".")[0]
                     source = self._CUSTOMER_FIELD_ALIASES.get(field)
                     if field not in payload and source in payload:
@@ -1167,7 +1251,7 @@ class SigmaClient:
                         changed = True
                 self._diag(
                     "Painel pediu campo(s) "
-                    + ", ".join(sorted(exc.errors))
+                    + ", ".join(sorted(fields_from_422(exc)))
                     + f" na criação do cliente ({self.base}{path})"
                     + (" — reenviando adaptado" if changed
                        else " — sem valor conhecido, parei"))
@@ -1289,10 +1373,10 @@ class SigmaClient:
                         raise
                     if exc.status in (404, 405):
                         break
-                    if exc.status != 422 or not exc.errors:
+                    if exc.status != 422 or not fields_from_422(exc):
                         break
                     added = False
-                    for field in exc.errors:
+                    for field in fields_from_422(exc):
                         field = str(field).split(".")[0]
                         if field in body:
                             continue
@@ -1313,7 +1397,7 @@ class SigmaClient:
                         break
                     self._diag(
                         "Painel pediu campo(s) "
-                        + ", ".join(sorted(exc.errors))
+                        + ", ".join(sorted(fields_from_422(exc)))
                         + f" no {method} de conexões — reenviando "
                           "com os valores existentes")
             if last is not None and last.status == 422:

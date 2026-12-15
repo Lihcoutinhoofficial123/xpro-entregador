@@ -116,6 +116,13 @@ class Engine:
             "name": order.get("name") or order.get("username") or desired,
             "email": order.get("email") or "",
             "whatsapp": order.get("phone") or order.get("whatsapp") or "",
+            # v30: formulário completo de uma vez — telegram,
+            # servidores em branco (não mexer), mensalista
+            # desmarcado no pré-pago (pós sobrescreve abaixo).
+            "telegram": "",
+            "servers": [],
+            "membership_active": "NO",
+            "disable_after_days_without_recharge": 0,
         }
         if pos_value:
             body.update({
@@ -421,6 +428,22 @@ class Engine:
         self.state.set_json("delivery_lock",
                             {"owner": owner, "at": time.time()})
         try:
+            # v30: versão nova = correção nova. A pausa de
+            # tentativas herdada da versão anterior travava o
+            # pedido corrigido (real: v29 instalada, fila
+            # consultada, nenhuma tentativa — a notificação
+            # seguia mostrando o erro da v28). Trocar de versão
+            # zera pausas e o erro velho da notificação, pra
+            # entrega retomar sozinha ao ligar.
+            if self.state.get("engine_version") != __version__:
+                self.state.set("engine_version", __version__)
+                zeradas = self.state.reset_attempts()
+                self.state.set_json("notif_estado", {})
+                if zeradas:
+                    self.log(
+                        f"Versão nova ({__version__}) — pausa de "
+                        f"{zeradas} pedido(s) zerada, tentando "
+                        "de novo já")
             return self._run_once_locked()
         finally:
             self.state.set_json("delivery_lock", {})
