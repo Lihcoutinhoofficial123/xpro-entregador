@@ -196,15 +196,18 @@ class TestV33(unittest.TestCase):
         bundle = (
             'const a=id=>api.post(`/resellers/${id}/credits/'
             'remove-credits`,{credits:1});'
-            'const b=(credits,type)=>api.post("/credits",'
-            '{reseller_id:1,credits:credits,type:type});'
+            # v35: "/credits" genérica deu 404 real e saiu;
+            # a próxima conhecida é a do modal de revenda.
+            'const b=(id,credits,type)=>api.post('
+            '`/resellers/${id}/credits`,'
+            '{credits:credits,type:type});'
             '"Adicionar créditos Saldo Atual"')
         sigma = FakeSigma(
             bundle=bundle,
             credit_routes={
                 "/resellers/VdWXEza13q/credits/remove-credits":
                     "404",
-                "/credits": "modal-id-corpo"})
+                "/resellers/VdWXEza13q/credits": "modal"})
         result, _http = run_engine(sigma)
         self.assertEqual(result, 1)
         self.assertEqual(sigma._row("VdWXEza13q")["credits"], 5)
@@ -240,14 +243,21 @@ class TestV33(unittest.TestCase):
         self.assertTrue(fulfill["emailBuyer"])
 
     def test_sem_rota_conhecida_nao_chuta(self):
+        # v35: sem bundle/mapa, a única candidata é a edição
+        # PATCH provada (v11) — nenhuma rota inventada. Nesta
+        # réplica ela responde 404: saldo intacto, sem entrega.
         sigma = FakeSigma(bundle="", routes=[])
         with self.assertRaises(DeliveryError):
             sigma.remove_credits(
                 "VdWXEza13q", 5, username="eu3419",
                 current=10, target=5)
-        self.assertEqual(sigma.posts, [])
+        self.assertEqual(
+            sigma.posts,
+            [("PATCH", "/resellers/VdWXEza13q",
+              {"username": "eu3419", "credits": 5})])
         self.assertEqual(sigma._row("VdWXEza13q")["credits"], 10)
-        self.assertIn("nenhuma", "\n".join(sigma.diag))
+        self.assertIn("PATCH /resellers/{id}",
+                      "\n".join(sigma.diag))
 
     def test_criacao_com_creditos_exatos_sem_ajuste(self):
         rows = [{"id": 11, "username": "revendaum",

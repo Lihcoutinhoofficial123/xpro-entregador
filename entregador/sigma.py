@@ -100,6 +100,15 @@ class SigmaClient:
     # preguiçosos já baixados na caça à rota do modal.
     _credit_route_ok: dict = field(default_factory=dict)
     _fetched_chunks: set = field(default_factory=set)
+    # v35: caminhos perto do modal que o filtro rejeitou, com
+    # motivo — sem isso o log v34 só dizia "nenhuma" e não
+    # dava pra saber o que o painel realmente mostra.
+    _credit_rejected: list = field(default_factory=list)
+    # Edição que mexeu o saldo pra valor errado sai das
+    # candidatas neste processo: repetir escalaria o saldo
+    # se o campo fosse delta em vez de saldo final.
+    _credit_edit_bad: bool = False
+    _credit_rejected_logged: tuple = ()
 
     # --- cookies ---
     def export_cookies(self) -> dict:
@@ -1568,7 +1577,10 @@ class SigmaClient:
     _CREDIT_DEAD = ("/resellers/{id}/credits/remove",
                     "/resellers/{id}/credits/add",
                     "/resellers/credit-transactions",
-                    "/subresellers/credit-transactions")
+                    "/subresellers/credit-transactions",
+                    # Genéricas: 404 real na v33 (21:18).
+                    "/credits", "/Credits", "/creditos",
+                    "/credit", "/credito")
     _CREDIT_EXCLUDED = {
         "purchase", "purchases", "buy", "billing", "order",
         "orders", "checkout", "payment", "payments", "invoice",
@@ -1594,9 +1606,21 @@ class SigmaClient:
         return None
 
     @classmethod
-    def _normalize_credit_path(cls, raw: str) -> str | None:
+    def _normalize_credit_path(cls, raw: str,
+                               allow_balance: bool = False
+                               ) -> str | None:
         path = (raw or "").strip().split("?")[0].split("#")[0]
         path = re.sub(r"\$\{[^}]*\}", "{id}", path)
+        # v35: variável de base no começo da chamada dinâmica
+        # (`${baseUrl}/resellers/${id}/credits`) vira {id} na
+        # troca acima — é base, não id: fora do caminho final.
+        if path.startswith("{id}/") or path.startswith("/{id}/"):
+            rest = "/" + path.split("/", 2)[-1] \
+                if path.startswith("/{id}/") else path[5:]
+            if "reseller" in norm(rest) or \
+                    "credit" in norm(rest):
+                path = rest if rest.startswith("/") \
+                    else "/" + rest
         path = re.sub(r":(?:id|reseller\w*|user\w*)", "{id}", path)
         path = re.sub(r"\{(?:reseller\w*|user\w*|uuid)\}",
                       "{id}", path)
@@ -1610,7 +1634,10 @@ class SigmaClient:
             path = "/" + path
         path = re.sub(r"/+", "/", path).rstrip("/") or "/"
         low = norm(path)
-        if "credit" not in low and "credito" not in low:
+        if "credit" not in low and "credito" not in low and \
+                not (allow_balance and any(
+                    w in low for w in
+                    ("balance", "wallet", "saldo", "adjust"))):
             return None
         if "reseller-api" in low or "membership" in low:
             return None
@@ -1627,31 +1654,94 @@ class SigmaClient:
             return None
         return path
 
+    @staticmethod
+    def _safe_rejected_path(raw: str) -> str:
+        """Caminho pro log dos rejeitados: só a rota, sem
+        query, sem id comprido, sem dado pessoal."""
+        path = re.sub(r"\$\{[^}]*\}", "{id}", raw or "")
+        path = path.split("?")[0].split("#")[0].strip()
+        path = re.sub(r"/[A-Za-z0-9]{10,}(?=/|$)", "/{id}", path)
+        path = re.sub(r"[^A-Za-z0-9_./{}\-]", "", path)
+        return path[:80]
+
+    @classmethod
+    def _credit_expressions(cls, text: str):
+        """Chamadas de caminho no bundle, inclusive dinâmicas.
+
+        v35 (log real 2026-12-14 21:32, v34): 67 rótulos do
+        modal no bundle e NENHUMA candidata — o filtro só via
+        literal solto com "credit". Chamada montada na hora
+        (template com variável de base, concatenação
+        "/resellers/" + id + "/credits", base + caminho)
+        caía fora ou virava genérica rejeitada. Aqui a
+        expressão inteira é resolvida pro caminho final:
+        literal fica, variável de id vira {id}, variável de
+        base no começo some. Só caminho que o painel mostra.
+        """
+        exprs = []  # (start, end, caminho_resolvido, dinamica)
+        lit = r"""["'`]([^"'`\\\n]{1,140})["'`]"""
+        var = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*"
+        chain = re.compile(
+            rf"(?:{lit}|{var})(?:\s*\+\s*(?:{lit}|{var}))+")
+        spans = []
+        for m in chain.finditer(text):
+            parts = re.findall(
+                rf"""["'`]([^"'`\\\n]*)["'`]|({var})""",
+                m.group(0))
+            joined = ""
+            for i, (literal, name) in enumerate(parts):
+                if literal:
+                    joined += literal
+                elif i == 0 and re.search(
+                        r"base|api|url|host|origin", name, re.I):
+                    continue  # variável de base: fora
+                else:
+                    joined += "{id}"
+            low = norm(joined)
+            if "/" in joined and any(w in low for w in (
+                    "credit", "credito", "balance", "wallet",
+                    "saldo", "reseller")):
+                exprs.append((m.start(), m.end(), joined, True))
+                spans.append((m.start(), m.end()))
+        for m in re.finditer(lit, text):
+            if any(a <= m.start() < b for a, b in spans):
+                continue  # já resolvida na concatenação
+            raw = m.group(1)
+            low = norm(raw)
+            if any(w in low for w in (
+                    "credit", "credito", "balance", "wallet",
+                    "saldo")) or ("reseller" in low and
+                                  "/" in raw):
+                exprs.append((m.start(), m.end(), raw,
+                              "${" in raw))
+        exprs.sort()
+        return exprs
+
     @classmethod
     def _credit_candidates_from_text(cls, text: str,
-                                     action: str) -> list[dict]:
+                                     action: str,
+                                     rejected: list | None = None
+                                     ) -> list[dict]:
         found: dict[tuple, dict] = {}
         if not text:
             return []
         labels = [m.start() for m in
                   cls._CREDIT_LABEL.finditer(text)]
-        for match in re.finditer(r"""["'`]([^"'`\\\n]{2,140})["'`]""",
-                                 text):
-            raw = match.group(1)
-            if "credit" not in norm(raw) and \
-                    "credito" not in norm(raw):
-                continue
-            if "/" not in raw and norm(raw) not in (
-                    "credits", "credit", "creditos", "credito"):
-                continue
-            path = cls._normalize_credit_path(raw)
-            if not path:
-                continue
-            path_action = cls._credit_action_of(path)
-            if path_action and path_action != action:
-                continue  # sentido oposto nunca entra
-            before = text[max(0, match.start() - 240):match.start()]
-            after = text[match.end():match.end() + 520]
+
+        def reject(raw, reason, near_modal):
+            if rejected is not None and near_modal:
+                item = (cls._safe_rejected_path(raw), reason)
+                if item[0] and item not in rejected:
+                    rejected.append(item)
+
+        for start, end, raw, dynamic in \
+                cls._credit_expressions(text):
+            before = text[max(0, start - 240):start]
+            after = text[end:end + 520]
+            modal_dist = min((abs(start - p) for p in labels),
+                             default=None)
+            near_modal = modal_dist is not None and \
+                modal_dist < 3000
             method = None
             mm = list(re.finditer(
                 r"\.(post|put|patch)\s*\(\s*$", before, re.I))
@@ -1680,14 +1770,43 @@ class SigmaClient:
                 after)
             if im:
                 id_key = im.group(1)
-            # Contexto real do modal: rótulo específico perto
-            # da chamada (o modal e o fetch moram no mesmo
-            # chunk). Sem isso, caminho de revenda ou corpo
-            # id+tipo também provam que é ajuste, não compra.
-            modal_dist = min(
-                (abs(match.start() - p) for p in labels),
-                default=None)
-            modal = modal_dist is not None and modal_dist < 3000
+            # Caminho sem "credit" só entra se for de revenda
+            # com balance/wallet/saldo/adjust E contexto de
+            # chamada do modal (método ou corpo do modal) —
+            # senão é só rota de tela citada no bundle.
+            low_raw = norm(raw)
+            has_credit = "credit" in low_raw or \
+                "credito" in low_raw
+            if not has_credit and not (
+                    "reseller" in low_raw and near_modal and
+                    (method or amount_keys or type_key)):
+                reject(raw, "sem-credit-no-caminho", near_modal)
+                continue
+            if "/" not in raw and norm(raw) not in (
+                    "credits", "credit", "creditos", "credito"):
+                reject(raw, "sem-barra", near_modal)
+                continue
+            path = cls._normalize_credit_path(
+                raw, allow_balance=not has_credit)
+            if not path:
+                parts = {q for q in re.split(
+                    r"[/\-_]+", low_raw.strip("{}")) if q}
+                if parts & cls._CREDIT_EXCLUDED:
+                    reason = "compra/billing/historico"
+                elif cls._safe_rejected_path(raw) in \
+                        cls._CREDIT_DEAD or \
+                        "/" + norm(raw).strip("/") in \
+                        cls._CREDIT_DEAD:
+                    reason = "rota-morta-404"
+                else:
+                    reason = "caminho-invalido"
+                reject(raw, reason, near_modal)
+                continue
+            path_action = cls._credit_action_of(path)
+            if path_action and path_action != action:
+                reject(path, "sentido-oposto", near_modal)
+                continue  # sentido oposto nunca entra
+            modal = near_modal
             score = 60
             low = norm(path)
             if "reseller" in low:
@@ -1702,6 +1821,8 @@ class SigmaClient:
                 score += 6
             if modal:
                 score += 30 if modal_dist < 800 else 18
+            if dynamic:
+                score += 4
             if "reseller" in low and "{id}" in path:
                 score += 12
             cand = {"method": method or "POST", "path": path,
@@ -1709,7 +1830,14 @@ class SigmaClient:
                     "type_key": type_key,
                     "type_value": type_value, "id_key": id_key,
                     "source": "bundle", "score": score,
-                    "modal": modal and method is not None,
+                    # v35: modal perto vale mesmo sem método
+                    # colado no literal (chamada dinâmica /
+                    # função do serviço) — genérica morta e
+                    # compra já saíram acima.
+                    "modal": modal and bool(
+                        method or dynamic or amount_keys
+                        or type_key or id_key),
+                    "dynamic": dynamic,
                     "neutral": path_action is None}
             key = (cand["method"], path)
             if key not in found or \
@@ -1717,7 +1845,10 @@ class SigmaClient:
                 found[key] = cand
         return list(found.values())
 
-    def _credit_candidates(self, action: str) -> list[dict]:
+    def _credit_candidates(self, action: str,
+                           target: int | None = None,
+                           username: str | None = None
+                           ) -> list[dict]:
         if not self._bundle_texts:
             try:
                 self.discover_routes()
@@ -1732,17 +1863,24 @@ class SigmaClient:
                           "source": "provada", "score": 999,
                           "neutral": self._credit_action_of(
                               ok[1]) is None}
+        rejected: list = []
         for text in self._bundle_texts:
             for cand in self._credit_candidates_from_text(
-                    text, action):
-                # v34: sem contexto do modal, sem caminho de
-                # revenda e sem corpo id+tipo, é rota genérica
-                # da tela (404 real /credits) ou de compra —
-                # não tenta. Saldo de cliente não é cobaia.
+                    text, action, rejected):
+                # v34/v35: sem contexto do modal, sem caminho
+                # de revenda e sem corpo id+tipo, é rota
+                # genérica da tela (404 real /credits) ou de
+                # compra — não tenta, mas REGISTRA o rejeitado
+                # com motivo pro log (v34 não registrava).
                 if not cand.get("modal") and \
                         "reseller" not in norm(cand["path"]) and \
                         not (cand.get("id_key") and
                              cand.get("type_key")):
+                    item = (self._safe_rejected_path(
+                                cand["path"]),
+                            "sem-contexto-do-modal")
+                    if item not in rejected:
+                        rejected.append(item)
                     continue
                 key = (cand["method"], cand["path"])
                 if key not in by_key or cand["score"] > \
@@ -1765,6 +1903,25 @@ class SigmaClient:
                     "type_value": None, "id_key": None,
                     "source": "mapa", "score": 55,
                     "neutral": path_action is None}
+        self._credit_rejected = rejected[:16]
+        # v35: edição da revenda como candidata conhecida —
+        # PATCH /resellers/{id} é rota PROVADA no aparelho
+        # (v11, reset de senha) e o formulário de edição tem
+        # o campo credits (mesmo da criação). Corpo vai com
+        # username + credits=ALVO (saldo final, não delta);
+        # 422 completa com valores existentes da linha, sem
+        # tocar em senha. Score baixo: modal de verdade, se
+        # aparecer no bundle, tenta antes. Saldo conferido
+        # na lista depois, como toda candidata.
+        if target is not None and not self._credit_edit_bad:
+            key = ("PATCH", "/resellers/{id}")
+            if key not in by_key:
+                by_key[key] = {
+                    "method": "PATCH", "path": "/resellers/{id}",
+                    "amount_keys": ["credits"], "type_key": None,
+                    "type_value": None, "id_key": None,
+                    "source": "edicao-provada", "score": 35,
+                    "kind": "edit", "neutral": False}
         # Base provada sai do caminho: call() remonta com ela.
         out = []
         for cand in by_key.values():
@@ -1793,21 +1950,16 @@ class SigmaClient:
         names.sort(key=lambda n: 0 if re.search(
             r"reseller|credit|revenda|subreseller", n, re.I)
             else 1)
-        # v34: o chunk do modal pode ter nome genérico; se os
-        # de revenda não trouxeram rótulo do modal, varre os
-        # demais (só GET, teto de tamanho) atrás dos rótulos.
-        has_label = any(self._CREDIT_LABEL.search(t)
-                        for t in self._bundle_texts)
+        # v35: rótulo do modal no bundle NÃO prova que o
+        # chunk do modal já veio — os 67 rótulos do log v34
+        # podem ser o dicionário de tradução, longe da
+        # chamada. Nome de revenda primeiro, depois os
+        # genéricos (só GET, teto), sempre.
         fetched = 0
         attempts = 0
         for name in names:
-            if fetched >= (8 if has_label else 24) or \
-                    attempts >= 24:
+            if fetched >= 16 or attempts >= 24:
                 break
-            if has_label and not re.search(
-                    r"reseller|credit|revenda|subreseller",
-                    name, re.I):
-                continue
             self._fetched_chunks.add(name)
             attempts += 1
             try:
@@ -1816,7 +1968,10 @@ class SigmaClient:
             except Exception:
                 continue
             text = getattr(resp, "text", "") or ""
-            if text and "credit" in norm(text) and \
+            low = norm(text)
+            if text and any(w in low for w in (
+                    "credit", "credito", "balance", "saldo",
+                    "reseller")) and \
                     sum(len(t) for t in self._bundle_texts) \
                     < 16_000_000:
                 self._bundle_texts.append(text)
@@ -1828,7 +1983,19 @@ class SigmaClient:
 
     @staticmethod
     def _credit_bodies(cand: dict, rid: Any, amount: int,
-                       action: str) -> list[dict]:
+                       action: str, target: int | None = None,
+                       username: str | None = None
+                       ) -> list[dict]:
+        if cand.get("kind") == "edit":
+            # Edição: credits é o saldo FINAL do formulário,
+            # não o delta. Username junto desde o início
+            # (PATCH valida o formulário inteiro, provado v11).
+            if target is None:
+                return []
+            body = {"credits": target}
+            if username:
+                body = {"username": username, **body}
+            return [body]
         amount_keys = cand.get("amount_keys") or ["credits"]
         id_in_path = "{id}" in cand["path"]
         id_keys = [cand["id_key"]] if cand.get("id_key") else \
@@ -1887,8 +2054,9 @@ class SigmaClient:
         tried: set[tuple] = set()
         last = None
         for phase in range(2):
-            candidates = [c for c in
-                          self._credit_candidates(action)
+            candidates = [c for c in self._credit_candidates(
+                              action, target=target,
+                              username=username)
                           if (c["method"], c["path"]) not in tried]
             if phase == 0:
                 labels = sum(len(self._CREDIT_LABEL.findall(t))
@@ -1899,6 +2067,17 @@ class SigmaClient:
                                  for c in candidates)
                        if candidates else "nenhuma")
                     + f" (rótulos do modal no bundle: {labels})")
+            if tuple(self._credit_rejected) != \
+                    self._credit_rejected_logged:
+                self._credit_rejected_logged = tuple(
+                    self._credit_rejected)
+                if self._credit_rejected:
+                    self._diag(
+                        "Caminhos perto do modal rejeitados: "
+                        + ", ".join(
+                            f"{path} ({reason})"
+                            for path, reason in
+                            self._credit_rejected[:10]))
             if not candidates:
                 if phase == 0 and self._fetch_credit_chunks():
                     continue
@@ -1908,7 +2087,8 @@ class SigmaClient:
                 path = cand["path"].replace("{id}", str(rid))
                 methods = [cand["method"]]
                 bodies = self._credit_bodies(
-                    cand, rid, amount, action)
+                    cand, rid, amount, action, target=target,
+                    username=username)
                 body_index = 0
                 while methods and body_index < len(bodies):
                     method = methods[0]
@@ -1970,6 +2150,8 @@ class SigmaClient:
                                         f"saldo conferido: {saldo}")
                                     return {"ok": True}
                                 if saldo != current:
+                                    if cand.get("kind") == "edit":
+                                        self._credit_edit_bad = True
                                     raise DeliveryError(
                                         "saldo-revenda",
                                         f"Saldo mexeu pra {saldo} "
@@ -1988,6 +2170,57 @@ class SigmaClient:
                             # Nada aplicado: adapta campo que
                             # o painel nomeou e tenta o próximo
                             # corpo conhecido da mesma rota.
+                            if cand.get("kind") == "edit":
+                                fields = fields_from_422(exc)
+                                if "credits" in fields:
+                                    # Edição recusou o alvo (ex.:
+                                    # mínimo do formulário maior
+                                    # que o pacote): subir pra 10
+                                    # mexeria o saldo errado —
+                                    # para esta candidata.
+                                    self._diag(
+                                        "Edição da revenda recusou "
+                                        f"credits={target} — "
+                                        "próxima conhecida")
+                                    methods = []
+                                    break
+                                row = (self.find_reseller(username)
+                                       if username else None) or {}
+                                novo = dict(body)
+                                for field in fields:
+                                    field = str(field).split(".")[0]
+                                    if field in novo or \
+                                            "password" in field:
+                                        continue  # senha nunca aqui
+                                    if field == "role":
+                                        novo[field] = \
+                                            self._row_role_value(row)
+                                    elif row.get(field) not in \
+                                            (None, ""):
+                                        novo[field] = row[field]
+                                    elif field == "status":
+                                        novo[field] = "ACTIVE"
+                                    elif field == "name":
+                                        novo[field] = username or ""
+                                    elif field in (
+                                            "whatsapp", "telegram",
+                                            "note", "email"):
+                                        novo[field] = ""
+                                    elif field == \
+                                            "membership_active":
+                                        novo[field] = "NO"
+                                if novo != body and \
+                                        novo not in bodies:
+                                    bodies.insert(body_index, novo)
+                                    self._diag(
+                                        "Painel pediu campo(s) "
+                                        + ", ".join(sorted(fields))
+                                        + " na edição da revenda — "
+                                          "reenviando com valores "
+                                          "existentes")
+                                    continue
+                                methods = []
+                                break
                             for field in fields_from_422(exc):
                                 field = str(field).split(".")[0]
                                 if field in ("credits", "amount",
@@ -2035,6 +2268,8 @@ class SigmaClient:
                             f"({saldo}) — tentando próximo "
                             "corpo/rota conhecida")
                         continue
+                    if cand.get("kind") == "edit":
+                        self._credit_edit_bad = True
                     raise DeliveryError(
                         "saldo-revenda",
                         f"Saldo mexeu pra {saldo} (esperado "
