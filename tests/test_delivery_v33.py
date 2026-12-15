@@ -188,7 +188,7 @@ class TestV33(unittest.TestCase):
                        if "/fulfill/" in u)
         self.assertTrue(fulfill["emailBuyer"])
         log = "\n".join(sigma.diag)
-        self.assertIn("Rotas de crédito no painel", log)
+        self.assertIn("Candidata: POST", log)
         self.assertIn("saldo conferido: 5", log)
         self.assertNotIn("exemplo.com", log)
 
@@ -243,9 +243,9 @@ class TestV33(unittest.TestCase):
         self.assertTrue(fulfill["emailBuyer"])
 
     def test_sem_rota_conhecida_nao_chuta(self):
-        # v35: sem bundle/mapa, a única candidata é a edição
-        # PATCH provada (v11) — nenhuma rota inventada. Nesta
-        # réplica ela responde 404: saldo intacto, sem entrega.
+        # v35/v36: sem bundle/mapa, só variantes de edição
+        # PATCH — nenhuma rota inventada. Nesta réplica elas
+        # respondem 404: saldo intacto, sem entrega.
         sigma = FakeSigma(bundle="", routes=[])
         with self.assertRaises(DeliveryError):
             sigma.remove_credits(
@@ -254,6 +254,10 @@ class TestV33(unittest.TestCase):
         self.assertEqual(
             sigma.posts,
             [("PATCH", "/resellers/VdWXEza13q",
+              {"username": "eu3419", "credit_balance": 5}),
+             ("PATCH", "/resellers/VdWXEza13q",
+              {"username": "eu3419", "balance": 5}),
+             ("PATCH", "/resellers/VdWXEza13q",
               {"username": "eu3419", "credits": 5})])
         self.assertEqual(sigma._row("VdWXEza13q")["credits"], 10)
         self.assertIn("PATCH /resellers/{id}",

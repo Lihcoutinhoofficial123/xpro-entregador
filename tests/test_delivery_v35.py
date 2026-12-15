@@ -88,7 +88,10 @@ class FakeSigma(SigmaClient):
                 "api", "422", status=422,
                 errors={"role": ["x"], "email": ["x"]})
         if mode == "edit-delta":
-            row["credits"] += body["credits"]
+            # v36: variantes de campo de saldo antes do
+            # credits são ignoradas; delta só no credits.
+            if "credits" in body:
+                row["credits"] += body["credits"]
             return {"ok": True}
         if mode == "edit-422-credits":
             raise DeliveryError(
@@ -100,7 +103,8 @@ class FakeSigma(SigmaClient):
                 raise DeliveryError(
                     "api", "username field is required",
                     status=422, errors={"username": ["x"]})
-            row["credits"] = body["credits"]
+            if "credits" in body:
+                row["credits"] = body["credits"]
             return {"ok": True}
         if path in ("/resellers/VdWXEza13q/credits",
                     "/resellers/VdWXEza13q/balance"):
@@ -154,8 +158,8 @@ class TestV35(unittest.TestCase):
         self.assertFalse(any(p[1] == "/resellers"
                              for p in sigma.posts))
         edit = [p for p in sigma.posts if p[0] == "PATCH"]
-        self.assertEqual(len(edit), 1)
-        self.assertEqual(edit[0][2],
+        # v36: variantes de saldo antes, credits por último.
+        self.assertEqual(edit[-1][2],
                          {"username": "eu3419", "credits": 5})
         # Compra/genérica/oposta nunca foram chamadas.
         self.assertFalse(any(
@@ -167,11 +171,10 @@ class TestV35(unittest.TestCase):
         diag = "\n".join(sigma.diag)
         self.assertIn("saldo conferido: 5", diag)
         # Rejeitados no log, com motivo e sem dado pessoal.
-        self.assertIn("Caminhos perto do modal rejeitados",
-                      diag)
-        self.assertIn("/credit-purchase "
+        self.assertIn("Rejeitado: /credit-purchase "
                       "(compra/billing/historico)", diag)
-        self.assertIn("/credits (rota-morta-404)", diag)
+        self.assertIn("Rejeitado: /credits "
+                      "(rota-morta-404)", diag)
         self.assertIn("sentido-oposto", diag)
         self.assertNotIn("compradora@exemplo.com", diag)
 
@@ -227,11 +230,12 @@ class TestV35(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertEqual(sigma.rows[0]["credits"], 5)
         edits = [p[2] for p in sigma.posts if p[0] == "PATCH"]
-        self.assertEqual(len(edits), 2)
-        self.assertEqual(edits[1]["role"], "reseller")
-        self.assertEqual(edits[1]["email"],
+        completo = [b for b in edits
+                    if b.get("credits") == 5
+                    and b.get("role") == "reseller"]
+        self.assertTrue(completo)
+        self.assertEqual(completo[-1]["email"],
                          "compradora@exemplo.com")
-        self.assertEqual(edits[1]["credits"], 5)
         for body in edits:
             self.assertNotIn("password", body)
 

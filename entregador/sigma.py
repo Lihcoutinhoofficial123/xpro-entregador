@@ -471,6 +471,50 @@ class SigmaClient:
                 found.append(route)
         return found[:160]
 
+    @staticmethod
+    def _chunk_names(text: str) -> list[str]:
+        """Arquivos .js citados no bundle, em qualquer formato.
+
+        v36 (log v35): só 4 chunks baixados e o do modal não
+        veio. O extrator antigo só via `assets/NOME.js`; SPA
+        Vite cita chunk preguiçoso como `./Resellers-abc.js`,
+        `Resellers-abc.js` ou com hash na query — tudo caía
+        fora e a rota do modal nunca era lida. Aqui entra
+        qualquer .js citado, normalizado pra caminho do site.
+        """
+        names: list[str] = []
+        for raw in re.findall(
+                r"""["'`]([^"'`\s]{3,140}?\.js(?:\?[^"'`]*)?)["'`]""",
+                text or ""):
+            name = raw.split("?")[0].strip()
+            if "://" in name or name.startswith("data:"):
+                continue
+            name = name.lstrip("./")
+            if "/" in name and not name.startswith(
+                    ("assets/", "build/", "static/", "js/")):
+                # Caminho com pasta desconhecida: só o arquivo,
+                # resolvido contra /assets/ (padrão Vite).
+                name = "assets/" + name.rsplit("/", 1)[-1]
+            elif "/" not in name:
+                name = "assets/" + name
+            if name not in names:
+                names.append(name)
+        return names
+
+    @staticmethod
+    def _chunk_priority(name: str) -> int:
+        low = norm(name)
+        if any(w in low for w in ("reseller", "subreseller",
+                                  "revenda")):
+            return 0
+        if any(w in low for w in ("credit", "credito",
+                                  "wallet", "balance")):
+            return 1
+        if any(w in low for w in ("customer", "cliente",
+                                  "dashboard", "panel")):
+            return 2
+        return 3
+
     def discover_routes(self) -> list[str]:
         # Mapa vazio também é resultado: sem cache, cada leitura
         # rebaixava o bundle inteiro (martelar o painel à toa).
@@ -487,7 +531,11 @@ class SigmaClient:
                 if ".js" in src and src not in queue:
                     queue.append(src)
             seen: set[str] = set()
-            while queue and len(seen) < 24:
+            # v36: fila priorizada (chunk de revenda primeiro)
+            # e teto maior — 24 em ordem de citação parava antes
+            # do chunk preguiçoso da tela de revendas/modal.
+            while queue and len(seen) < 48:
+                queue.sort(key=self._chunk_priority)
                 src = queue.pop(0)
                 url = urljoin(f"{PANEL}/", src)
                 if url in seen:
@@ -496,15 +544,14 @@ class SigmaClient:
                 js = self._http("GET", url, timeout=30)
                 text = js.text or ""
                 if text and sum(len(t) for t in
-                                self._bundle_texts) < 12_000_000:
+                                self._bundle_texts) < 20_000_000:
                     self._bundle_texts.append(text)
                 for route in self.extract_routes(text):
                     if route not in routes:
                         routes.append(route)
-                # Chunks preguiçosos citados no bundle principal.
-                for chunk in re.findall(
-                        r"""["'`]([^"'`]*assets/[^"'`]*\.js)["'`]""",
-                        text):
+                # Chunks preguiçosos citados no bundle (v36:
+                # qualquer formato de nome, não só assets/).
+                for chunk in self._chunk_names(text):
                     if chunk not in queue:
                         queue.append(chunk)
         except requests.RequestException:
@@ -1591,10 +1638,16 @@ class SigmaClient:
         "logs", "extract", "extrato", "list", "comprar",
         "compra", "compras", "pagamento", "pagamentos",
         "pedido", "pedidos", "fatura", "faturas"}
+    # v36: no chunk do componente os textos vêm por chave
+    # i18n (t("CreditsConsumed")), sem frase PT perto da
+    # chamada — chave do modal também é contexto do modal.
     _CREDIT_LABEL = re.compile(
         r"adicionar\s+cr|remover\s+cr|retirar\s+cr|"
         r"saldo\s+atual|ap[oó]s\s+(?:remo|adi)|"
-        r"add\s+credits|remove\s+credits", re.I)
+        r"add\s+credits|remove\s+credits|"
+        r"CreditsConsumed|CrditsConsomms|RemoveCredits|"
+        r"AddCredits|CurrentBalance|AfterRemoval|"
+        r"AfterAddition|CreditsBalance", re.I)
 
     @classmethod
     def _credit_action_of(cls, path: str) -> str | None:
@@ -1637,7 +1690,8 @@ class SigmaClient:
         if "credit" not in low and "credito" not in low and \
                 not (allow_balance and any(
                     w in low for w in
-                    ("balance", "wallet", "saldo", "adjust"))):
+                    ("balance", "wallet", "saldo", "adjust",
+                     "transaction", "transacao"))):
             return None
         if "reseller-api" in low or "membership" in low:
             return None
@@ -1646,7 +1700,19 @@ class SigmaClient:
         # compra/billing/histórico nunca é ajuste de saldo.
         parts = {p for p in re.split(r"[/\-_]+", low.strip("{}"))
                  if p}
-        if parts & cls._CREDIT_EXCLUDED:
+        blocked = parts & cls._CREDIT_EXCLUDED
+        # v36: transação COM id da revenda pode ser o modal
+        # (POST /resellers/{id}/credit-transactions) — a morta
+        # provada foi sem id (/resellers/credit-transactions
+        # 404 v33, segue em _CREDIT_DEAD). Histórico/relatório
+        # e compra/billing continuam fora sempre; 404/405/422
+        # = nada aplicado e saldo é conferido depois.
+        if blocked and blocked <= {"transaction",
+                                   "transactions",
+                                   "transacao", "transacoes"} \
+                and "{id}" in path:
+            blocked = set()
+        if blocked:
             return None
         if path in cls._CREDIT_DEAD:
             return None  # 404 real 2026-12-14: rota inventada
@@ -1700,7 +1766,8 @@ class SigmaClient:
             low = norm(joined)
             if "/" in joined and any(w in low for w in (
                     "credit", "credito", "balance", "wallet",
-                    "saldo", "reseller")):
+                    "saldo", "reseller", "adjust",
+                    "transaction")):
                 exprs.append((m.start(), m.end(), joined, True))
                 spans.append((m.start(), m.end()))
         for m in re.finditer(lit, text):
@@ -1710,8 +1777,8 @@ class SigmaClient:
             low = norm(raw)
             if any(w in low for w in (
                     "credit", "credito", "balance", "wallet",
-                    "saldo")) or ("reseller" in low and
-                                  "/" in raw):
+                    "saldo", "adjust", "transaction")) or \
+                    ("reseller" in low and "/" in raw):
                 exprs.append((m.start(), m.end(), raw,
                               "${" in raw))
         exprs.sort()
@@ -1754,19 +1821,22 @@ class SigmaClient:
                 if mm:
                     method = mm[-1].group(1).upper()
             amount_keys = []
-            for key in ("credits", "amount", "quantity", "qty",
-                        "value"):
+            for key in ("credits", "credit", "amount",
+                        "credits_amount", "credit_amount",
+                        "quantity", "qty", "value", "delta"):
                 if re.search(rf"\b{key}\s*:", after):
                     amount_keys.append(key)
             type_key = type_value = None
             tm = re.search(
-                r"""\b(type|action|operation|mode)\s*:\s*"""
+                r"""\b(type|action|operation|mode|"""
+                r"""transaction_type|credit_type)\s*:\s*"""
                 r"""["'`]([A-Za-z_\-]{2,24})["'`]""", after)
             if tm:
                 type_key, type_value = tm.group(1), tm.group(2)
             id_key = None
             im = re.search(
-                r"\b(reseller_id|resellerId|user_id|userId)\s*:",
+                r"\b(reseller_id|resellerId|subreseller_id|"
+                r"sub_reseller_id|user_id|userId)\s*:",
                 after)
             if im:
                 id_key = im.group(1)
@@ -1777,9 +1847,18 @@ class SigmaClient:
             low_raw = norm(raw)
             has_credit = "credit" in low_raw or \
                 "credito" in low_raw
+            # v36: caminho de saldo/transação sem "credit" e
+            # sem "reseller" (ex.: /wallet/adjust com
+            # reseller_id+type no corpo) também é o modal se
+            # estiver perto do rótulo com método/corpo dele.
+            balance_path = any(w in low_raw for w in (
+                "balance", "wallet", "saldo", "adjust",
+                "transaction", "transacao"))
             if not has_credit and not (
-                    "reseller" in low_raw and near_modal and
-                    (method or amount_keys or type_key)):
+                    near_modal and (method or amount_keys
+                                    or type_key or id_key)
+                    and ("reseller" in low_raw
+                         or balance_path)):
                 reject(raw, "sem-credit-no-caminho", near_modal)
                 continue
             if "/" not in raw and norm(raw) not in (
@@ -1903,28 +1982,60 @@ class SigmaClient:
                     "type_value": None, "id_key": None,
                     "source": "mapa", "score": 55,
                     "neutral": path_action is None}
-        self._credit_rejected = rejected[:16]
-        # v35: edição da revenda como candidata conhecida —
+        self._credit_rejected = rejected[:24]
+        # Edição da revenda como candidata conhecida (v35/v36):
         # PATCH /resellers/{id} é rota PROVADA no aparelho
-        # (v11, reset de senha) e o formulário de edição tem
-        # o campo credits (mesmo da criação). Corpo vai com
-        # username + credits=ALVO (saldo final, não delta);
-        # 422 completa com valores existentes da linha, sem
-        # tocar em senha. Score baixo: modal de verdade, se
-        # aparecer no bundle, tenta antes. Saldo conferido
-        # na lista depois, como toda candidata.
+        # (v11, reset de senha), mas no log v35 o PATCH
+        # {username, credits:5} respondeu 2xx e o saldo NÃO
+        # mexeu (10) — credits parcial é ignorado na edição.
+        # Variantes conhecidas, nesta ordem, todas com saldo
+        # conferido depois e sem tocar em senha/servidores:
+        # Doc oficial da API (salva local): ResellerUpdate
+        # NÃO tem credits — update não transfere crédito, por
+        # desenho. PUT completo fora (risco de mexer em
+        # role/status à toa). Sobram, por último e inofensivas
+        # (saldo conferido): PATCH campo de saldo que a LINHA
+        # mostra e PATCH credits=alvo, caso a SPA difira.
+        # Score baixo: modal de verdade tenta antes.
+        edit_cands: list[dict] = []
         if target is not None and not self._credit_edit_bad:
-            key = ("PATCH", "/resellers/{id}")
-            if key not in by_key:
-                by_key[key] = {
-                    "method": "PATCH", "path": "/resellers/{id}",
-                    "amount_keys": ["credits"], "type_key": None,
+            row = {}
+            for r in getattr(self, "_last_resellers", []) or []:
+                if username and norm(str(
+                        r.get("username") or "")) == \
+                        norm(username):
+                    row = r
+                    break
+            uname = username or row.get("username") or ""
+            balance_keys = [k for k in (
+                "credit_balance", "balance", "wallet",
+                "saldo") if isinstance(
+                    row.get(k), (int, float))]
+            for i, bkey in enumerate(
+                    balance_keys or ["credit_balance",
+                                     "balance"]):
+                edit_cands.append({
+                    "method": "PATCH",
+                    "path": "/resellers/{id}",
+                    "amount_keys": [bkey], "type_key": None,
                     "type_value": None, "id_key": None,
-                    "source": "edicao-provada", "score": 35,
-                    "kind": "edit", "neutral": False}
+                    "source": f"edicao-{bkey}",
+                    "score": 35 - i, "kind": "edit",
+                    "variant": f"patch-{bkey}",
+                    "body": {"username": uname, bkey: target},
+                    "neutral": False})
+            edit_cands.append({
+                "method": "PATCH", "path": "/resellers/{id}",
+                "amount_keys": ["credits"], "type_key": None,
+                "type_value": None, "id_key": None,
+                "source": "edicao-provada", "score": 32,
+                "kind": "edit", "variant": "patch-credits",
+                "body": {"username": uname,
+                         "credits": target},
+                "neutral": False})
         # Base provada sai do caminho: call() remonta com ela.
         out = []
-        for cand in by_key.values():
+        for cand in list(by_key.values()) + edit_cands:
             cand = dict(cand)
             if self.base and cand["path"].startswith(
                     self.base + "/"):
@@ -1934,7 +2045,7 @@ class SigmaClient:
                 cand["path"] = cand["path"][4:]
             out.append(cand)
         out.sort(key=lambda c: -c["score"])
-        return out[:8]
+        return out[:12]
 
     def _fetch_credit_chunks(self) -> int:
         """Chunk preguiçoso da tela de revendas pode não ter
@@ -1942,23 +2053,23 @@ class SigmaClient:
         bundle cita com nome de revenda/crédito, só GET."""
         names: list[str] = []
         for text in self._bundle_texts:
-            for name in re.findall(
-                    r"assets/[A-Za-z0-9_.\-]+\.js", text or ""):
+            for name in self._chunk_names(text):
                 if name not in names and \
                         name not in self._fetched_chunks:
                     names.append(name)
-        names.sort(key=lambda n: 0 if re.search(
-            r"reseller|credit|revenda|subreseller", n, re.I)
-            else 1)
-        # v35: rótulo do modal no bundle NÃO prova que o
+        names.sort(key=self._chunk_priority)
+        # v35/v36: rótulo do modal no bundle NÃO prova que o
         # chunk do modal já veio — os 67 rótulos do log v34
         # podem ser o dicionário de tradução, longe da
-        # chamada. Nome de revenda primeiro, depois os
-        # genéricos (só GET, teto), sempre.
+        # chamada. v35 baixou só 4 (extrator só via
+        # assets/NOME.js e teto curto). Agora: qualquer
+        # formato de nome, revenda/crédito primeiro, depois
+        # os genéricos (só GET de arquivo estático, teto).
         fetched = 0
         attempts = 0
+        kept: list[str] = []
         for name in names:
-            if fetched >= 16 or attempts >= 24:
+            if fetched >= 32 or attempts >= 64:
                 break
             self._fetched_chunks.add(name)
             attempts += 1
@@ -1967,18 +2078,24 @@ class SigmaClient:
                     "GET", urljoin(f"{PANEL}/", name), timeout=30)
             except Exception:
                 continue
+            if getattr(resp, "status_code", 200) >= 400:
+                continue
             text = getattr(resp, "text", "") or ""
             low = norm(text)
             if text and any(w in low for w in (
                     "credit", "credito", "balance", "saldo",
                     "reseller")) and \
                     sum(len(t) for t in self._bundle_texts) \
-                    < 16_000_000:
+                    < 24_000_000:
                 self._bundle_texts.append(text)
                 fetched += 1
+                kept.append(name.rsplit("/", 1)[-1][:48])
         if fetched:
-            self._diag(f"Chunks de revenda/crédito baixados "
-                       f"pra achar a rota: {fetched}")
+            self._diag(f"Chunks baixados pra achar a rota do "
+                       f"modal: {fetched} (tentados {attempts})")
+            for i in range(0, len(kept), 3):
+                self._diag("Chunk lido: "
+                           + ", ".join(kept[i:i + 3]))
         return fetched
 
     @staticmethod
@@ -1987,9 +2104,12 @@ class SigmaClient:
                        username: str | None = None
                        ) -> list[dict]:
         if cand.get("kind") == "edit":
-            # Edição: credits é o saldo FINAL do formulário,
-            # não o delta. Username junto desde o início
-            # (PATCH valida o formulário inteiro, provado v11).
+            # Edição: campo de saldo é o valor FINAL, não o
+            # delta. Corpo montado na candidata (PUT completo
+            # ou campo de saldo da linha); username junto
+            # desde o início (valida o formulário, v11).
+            if cand.get("body"):
+                return [dict(cand["body"])]
             if target is None:
                 return []
             body = {"credits": target}
@@ -2002,14 +2122,17 @@ class SigmaClient:
             ["reseller_id", "id", "user_id"]
         type_values = {
             "remove": ["remove", "REMOVE", "remover", "debit",
-                       "subtract", "decrease"],
+                       "DEBIT", "subtract", "decrease",
+                       "REMOVE_CREDITS", "remove_credits",
+                       "out", "OUT"],
             "add": ["add", "ADD", "adicionar", "deposit",
-                    "recharge", "increase"],
+                    "credit", "CREDIT", "recharge", "increase",
+                    "ADD_CREDITS", "add_credits", "in", "IN"],
         }[action]
         bodies: list[dict] = []
 
         def push(body: dict) -> None:
-            if body not in bodies and len(bodies) < 12:
+            if body not in bodies and len(bodies) < 16:
                 bodies.append(body)
 
         for amount_key in amount_keys[:2]:
@@ -2019,10 +2142,16 @@ class SigmaClient:
             if cand.get("type_key") and cand.get("type_value"):
                 # Valor que o bundle mostra manda, se for do
                 # sentido certo (ou neutro no contexto).
+                # Contábil: type=credit soma, type=debit tira —
+                # valor do sentido oposto nunca vai (v36).
                 value = str(cand["type_value"])
-                if norm(value) in type_values or \
+                opposite = {"credit", "deposit", "add"} \
+                    if action == "remove" else \
+                    {"debit", "withdraw", "remove"}
+                if norm(value) not in opposite and (
+                        norm(value) in type_values or
                         SigmaClient._credit_action_of(
-                            "/" + value) in (None, action):
+                            "/" + value) in (None, action)):
                     push({**base, cand["type_key"]: value})
             if cand.get("neutral"):
                 type_keys = [cand["type_key"]] if \
@@ -2042,6 +2171,14 @@ class SigmaClient:
                         push({**alt, "type": type_values[0]})
                     else:
                         push(alt)
+        # Último corpo conhecido: delta assinado (API de ajuste
+        # sem tipo, ex.: {delta:-5}). Só depois dos tipos; saldo
+        # conferido decide, valor errado para sem empilhar.
+        signed = -amount if action == "remove" else amount
+        delta_body = {"delta": signed}
+        if not id_in_path:
+            delta_body[id_keys[0]] = rid
+        push(delta_body)
         return bodies
 
     def _adjust_credits(self, action: str, rid: Any,
@@ -2051,39 +2188,57 @@ class SigmaClient:
         if amount <= 0:
             raise DeliveryError("saldo-revenda",
                                 "Ajuste de créditos inválido")
+        # v36: campos de saldo que a linha realmente traz
+        # (sanitizado) — é o que decide o campo da edição.
+        for r in getattr(self, "_last_resellers", []) or []:
+            if username and norm(str(r.get("username")
+                                     or "")) == norm(username):
+                saldo_campos = {
+                    k: r[k] for k in r
+                    if any(w in norm(str(k)) for w in (
+                        "credit", "balance", "wallet",
+                        "saldo"))
+                    and isinstance(r[k], (int, float, str))}
+                self._diag(
+                    "Campos de saldo na linha: "
+                    + (", ".join(f"{k}={v}" for k, v in
+                                 sorted(saldo_campos.items()))
+                       or "nenhum"))
+                break
         tried: set[tuple] = set()
         last = None
         for phase in range(2):
             candidates = [c for c in self._credit_candidates(
                               action, target=target,
                               username=username)
-                          if (c["method"], c["path"]) not in tried]
-            if phase == 0:
-                labels = sum(len(self._CREDIT_LABEL.findall(t))
-                             for t in self._bundle_texts)
+                          if (c["method"], c["path"],
+                              c.get("variant")) not in tried]
+            # v36 log sem corte: linha longa trunca em 220 no
+            # envio e comia candidatas/rejeitados (log v35).
+            # Uma candidata/rejeitado por linha curta.
+            labels = sum(len(self._CREDIT_LABEL.findall(t))
+                         for t in self._bundle_texts)
+            self._diag(
+                f"Créditos fase {phase + 1}: "
+                f"{len(candidates)} candidata(s), "
+                f"rótulos do modal: {labels}")
+            for cand in candidates:
                 self._diag(
-                    "Rotas de crédito no painel (bundle/mapa): "
-                    + (", ".join(f"{c['method']} {c['path']}"
-                                 for c in candidates)
-                       if candidates else "nenhuma")
-                    + f" (rótulos do modal no bundle: {labels})")
+                    f"Candidata: {cand['method']} "
+                    f"{cand['path']} [{cand['source']}]")
             if tuple(self._credit_rejected) != \
                     self._credit_rejected_logged:
                 self._credit_rejected_logged = tuple(
                     self._credit_rejected)
-                if self._credit_rejected:
-                    self._diag(
-                        "Caminhos perto do modal rejeitados: "
-                        + ", ".join(
-                            f"{path} ({reason})"
-                            for path, reason in
-                            self._credit_rejected[:10]))
+                for path, reason in self._credit_rejected[:16]:
+                    self._diag(f"Rejeitado: {path} ({reason})")
             if not candidates:
                 if phase == 0 and self._fetch_credit_chunks():
                     continue
                 break
             for cand in candidates:
-                tried.add((cand["method"], cand["path"]))
+                tried.add((cand["method"], cand["path"],
+                           cand.get("variant")))
                 path = cand["path"].replace("{id}", str(rid))
                 methods = [cand["method"]]
                 bodies = self._credit_bodies(
