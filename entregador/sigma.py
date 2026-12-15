@@ -879,7 +879,12 @@ class SigmaClient:
             if defaults.get(field) not in (None, ""):
                 return defaults[field]
             known = {
-                "role": row.get("role_label") or "Revenda",
+                # v31: o valor que a API guarda (row["role"]) manda;
+                # "Revenda" é só o rótulo da tela — mandar o rótulo
+                # tomou 400 "sem permissão para criar um revenda
+                # com essa permissão" na criação (2026-12-14 20:25).
+                "role": row.get("role") or row.get("role_label")
+                        or "Revenda",
                 "credits": row_credits(row) if row_credits(row)
                            is not None else 0,
                 "name": username,
@@ -936,13 +941,66 @@ class SigmaClient:
         raise last
 
     def list_resellers(self) -> list[dict]:
-        return self._list("/resellers", "resellers")
+        rows = self._list("/resellers", "resellers")
+        # v31: guarda a última lista lida — é dela que a criação
+        # aprende o valor real da permissão, sem chamada extra
+        # (o motor já lista antes de criar, anti-duplicado).
+        self._last_resellers = rows
+        return rows
 
     def find_reseller(self, username: str) -> dict | None:
         for row in self.list_resellers():
             if norm(str(row.get("username") or "")) == norm(username):
                 return row
         return None
+
+    def _role_candidates(self, target_label: str) -> list:
+        """Valores CONHECIDOS da permissão, na ordem de tentativa.
+
+        Erro real (2026-12-14 20:25, v30): POST /api/resellers com
+        role="Revenda" -> 400 "Você não tem permissão para criar
+        um revenda com essa permissão". "Revenda" é o rótulo que a
+        tela mostra; a API guarda outro valor (a linha da lista
+        traz role + role_label). A criação nova pela API nunca
+        tinha passado — a prova das 09:58 reaproveitou revenda
+        existente. Então o valor certo se APRENDE da lista de
+        revendas do próprio painel: linhas cujo role_label é o
+        alvo entregam o role real. Depois vem o rótulo (valor que
+        já era enviado). Nada além disso: valor novo não se chuta.
+        Regra do Willian segue no motor: Revenda até 30 créditos,
+        Revenda Master só acima de 50 — aqui só troca a
+        representação do MESMO alvo.
+        """
+        candidates: list = []
+        rows = getattr(self, "_last_resellers", None)
+        if rows is None:
+            try:
+                rows = self.list_resellers()
+            except Exception as exc:  # aprender é opcional
+                self._diag("Não deu pra aprender a permissão da "
+                           f"lista ({type(exc).__name__}) — "
+                           "tentando o rótulo")
+                rows = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            label = row.get("role_label") or row.get("permission_label")
+            if norm(str(label or "")) != norm(target_label):
+                continue
+            for key in ("role", "permission", "role_id",
+                        "permission_id"):
+                value = row.get(key)
+                if value not in (None, "") \
+                        and value not in candidates:
+                    candidates.append(value)
+                    break
+        if target_label not in candidates:
+            candidates.append(target_label)
+        if candidates and candidates[0] != target_label:
+            self._diag(
+                f"Permissão {target_label} no painel = "
+                f"{candidates[0]!r} (aprendido da lista de revendas)")
+        return candidates
 
     def create_reseller(self, body: dict) -> dict:
         """Cria revenda com o formulário COMPLETO de uma vez (v30).
@@ -972,6 +1030,13 @@ class SigmaClient:
         payload.setdefault("force_change_password", True)
         payload.setdefault("must_change_password", True)
         payload.setdefault("role", "Revenda")
+        # v31: troca o rótulo pelo valor real aprendido da lista;
+        # se o painel recusar (400 de permissão / 422 de role),
+        # tenta a próxima representação conhecida na MESMA
+        # tentativa (400/422 = nada criado, seguro reenviar).
+        role_candidates = self._role_candidates(
+            str(payload.get("role") or "Revenda"))
+        payload["role"] = role_candidates[0]
         payload.setdefault("credits", 10)
         payload.setdefault("name", payload.get("username") or "")
         payload.setdefault("email", "")
@@ -1019,8 +1084,24 @@ class SigmaClient:
             "must_change_password": [1, True],
         }
 
+        def next_role() -> bool:
+            """Próxima representação conhecida da permissão."""
+            current = payload.get("role")
+            start = role_candidates.index(current) + 1 \
+                if current in role_candidates else 0
+            for cand in role_candidates[start:]:
+                if cand == current:
+                    continue
+                payload["role"] = cand
+                self._diag(
+                    "Painel recusou a permissão "
+                    f"{current!r} — tentando {cand!r} "
+                    "(representação conhecida da lista)")
+                return True
+            return False
+
         last = None
-        for _round in range(10):
+        for _round in range(12):
             try:
                 return self.call("POST", "/resellers", payload)
             except DeliveryError as exc:
@@ -1028,9 +1109,19 @@ class SigmaClient:
                 if exc.step in ("sessao-expirada", "api-rate",
                                 "cloudflare"):
                     raise
+                # v31: 400 de permissão (erro real 2026-12-14
+                # 20:25) — nada criado; troca a representação
+                # do role pela próxima conhecida e reenvia.
+                if exc.status == 400 and "permiss" in norm(str(exc)):
+                    if next_role():
+                        continue
+                    raise
                 if exc.status != 422:
                     raise
                 fields = fields_from_422(exc)
+                if any(f in ("role", "permission") for f in fields) \
+                        and next_role():
+                    continue
                 if not fields:
                     raise
                 added = False

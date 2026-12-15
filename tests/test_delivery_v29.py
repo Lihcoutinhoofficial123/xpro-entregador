@@ -44,6 +44,9 @@ class FakeSigma(SigmaClient):
             return {"data": dict(self.row)}
         raise AssertionError(f"chamada inesperada {method} {path}")
 
+    def list_resellers(self):
+        return []  # v31: sem lista, só o rótulo é conhecido
+
     def find_reseller(self, username):
         if self.row and self.row["username"] == username:
             return dict(self.row)
