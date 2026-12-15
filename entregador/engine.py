@@ -438,8 +438,10 @@ class Engine:
             if self.state.get("engine_version") != __version__:
                 self.state.set("engine_version", __version__)
                 zeradas = self.state.reset_attempts()
-                self.state.set_json("notif_estado", {})
                 if zeradas:
+                    # Erro velho sai da barra junto com a pausa;
+                    # sem pausa zerada, notificação fica como está.
+                    self.state.set_json("notif_estado", {})
                     self.log(
                         f"Versão nova ({__version__}) — pausa de "
                         f"{zeradas} pedido(s) zerada, tentando "
