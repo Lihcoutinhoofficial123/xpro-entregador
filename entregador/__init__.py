@@ -3,4 +3,4 @@
 Ordem do Willian: do zero, parte pequena, testa, deu certo, próxima.
 Cada módulo é uma parte com teste próprio em tests/.
 """
-__version__ = "37.0.0"
+__version__ = "38.0.0"

@@ -1,5 +1,13 @@
 """Mensalista automático — leitura, snapshot e ciclo dia 03.
 
+MODELO ÚNICO (decisão do Willian 2026-12-15, sem planos):
+adesão R$ 45, R$ 6 por cliente ativo/mês, vencimento dia 03.
+Cada cliente ativo libera até 3 telas/conexões no mesmo acesso:
+1 ativo = R$ 6/mês = até 3 clientes assistindo (não é R$ 6 por
+tela). Cliente ANTIGO já existente no Sigma com valor do modelo
+anterior NÃO muda sem o Willian mandar: o snapshot reconhece o
+valor legado gravado e mantém a cobrança nele (modelo="legado").
+
 Parte provada aqui: lógica pura + leitura pela rota de sessão já
 existente (list_resellers). NÃO provado ainda (depende do aparelho):
 - significado exato de "ativo" no Sigma (cliente x conexão);
@@ -15,7 +23,14 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
-PLAN_VALUES = {1: 7, 2: 6, 3: 5, 4: 4}  # R$ por cliente ativo
+ADESAO = 45                    # R$ únicos de entrada (modelo único)
+UNIT_VALUE = 6                 # R$ por cliente ativo/mês (novo)
+CONNECTIONS_PER_ACTIVE = 3     # telas/conexões por cliente ativo
+# Valores do modelo anterior que um cliente já existente pode ter
+# gravados no Sigma. Não são oferta pra cliente novo: só servem
+# pra reconhecer e MANTER quem já estava neles, sem migrar ninguém
+# por conta própria. Valor fora daqui e do modelo único = revisão.
+LEGACY_UNIT_VALUES = frozenset({4, 5, 7})
 DUE_DAY = 3
 DUE_TIME = time(23, 30)
 
@@ -62,7 +77,7 @@ def note_value(note: str) -> int | None:
     if not m:
         return None
     value = float(m.group(1).replace(",", "."))
-    # Centavos na observação = divergência (planos são inteiros):
+    # Centavos na observação = divergência (valor é inteiro):
     # devolve -1 pra cair em needs_review em vez de passar batido.
     return int(value) if value == int(value) else -1
 
@@ -86,6 +101,7 @@ class Snapshot:
     email: str = ""
     whatsapp: str = ""
     unit_value: int | None = None
+    modelo: str = ""           # "unico" (R$ 6) | "legado" (antigo mantido)
     active_customers: int | None = None
     expiry: str = ""
     status: str = ""
@@ -118,11 +134,17 @@ def snapshot_from_row(row: dict, cycle: date) -> Snapshot:
     actives = _num(_first(row, _ACTIVE_KEYS))
     snap.active_customers = int(actives) if actives is not None else None
 
+    if snap.unit_value == UNIT_VALUE:
+        snap.modelo = "unico"
+    elif snap.unit_value in LEGACY_UNIT_VALUES:
+        snap.modelo = "legado"  # cliente antigo: mantém, não migra
     problems = []
     if not snap.reseller_id or not snap.username:
         problems.append("revenda sem id/username")
-    if snap.unit_value not in PLAN_VALUES.values():
-        problems.append(f"valor por ativo fora dos planos: {snap.unit_value}")
+    if not snap.modelo:
+        problems.append(
+            f"valor por ativo fora do modelo único/legado "
+            f"conhecido: {snap.unit_value}")
     nv = note_value(str(row.get("note") or ""))
     if nv is not None and snap.unit_value is not None and nv != snap.unit_value:
         problems.append(f"valor divergente: campo {snap.unit_value} x "
@@ -143,9 +165,10 @@ def count_active_customers(customers: list[dict], today: date) -> int:
     """Conta clientes ativos numa lista de clientes da revenda.
 
     SEMÂNTICA A PROVAR no aparelho: aqui ativo = status ativo e
-    vencimento >= hoje (quando os campos existem). Cliente com 3
-    conexões conta 1. Se o Sigma contar conexão, corrigir aqui
-    antes de cobrar cliente real.
+    vencimento >= hoje (quando os campos existem). Cliente com até
+    3 conexões/telas no mesmo acesso conta 1 ativo = R$ 6/mês (não
+    R$ 6 por tela). Se o Sigma contar conexão, corrigir aqui antes
+    de cobrar cliente real.
     """
     total = 0
     seen = set()

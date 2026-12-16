@@ -110,6 +110,7 @@ class SigmaClient:
     # se o campo fosse delta em vez de saldo final.
     _credit_edit_bad: bool = False
     _credit_rejected_logged: tuple = ()
+    _relogged: bool = False
 
     # --- cookies ---
     def export_cookies(self) -> dict:
@@ -332,8 +333,25 @@ class SigmaClient:
                 paths.append(fallback)
         return paths[:8]
 
-    def login(self) -> None:
-        if self.token or self.tokens or self.export_cookies():
+    def login(self, force: bool = False) -> None:
+        if force:
+            # v38: sessão morta (401 em todas as variantes, log
+            # 2026-12-15 20:03) era reutilizada pra sempre — o
+            # login() curto-circuitava por existir token/cookie e
+            # nunca relogava com a senha salva. Forçar limpa a
+            # sessão velha (cf_clearance fica: sem ele a
+            # Cloudflare barra) e cai no POST de senha abaixo.
+            clearance = self.session.cookies.get("cf_clearance")
+            self.token, self.tokens = "", []
+            self.auth_mode, self._auth_proved = "", False
+            self.logged_in = False
+            try:
+                self.session.cookies.clear()
+            except Exception:
+                pass
+            if clearance:
+                self.import_cookies({"cf_clearance": clearance})
+        elif self.token or self.tokens or self.export_cookies():
             # Sessão capturada da SPA: a leitura de prova decide a
             # variante (bearer/cookie/xsrf). POST de senha aqui só
             # traria verificação humana à toa.
@@ -683,6 +701,28 @@ class SigmaClient:
         return self._call_auth(method, path, body)
 
     def _probe_auth(self, path: str):
+        try:
+            return self._probe_auth_once(path)
+        except DeliveryError as exc:
+            if exc.step not in ("api-auth", "sessao-expirada") \
+                    or self._relogged or not self.email \
+                    or not self.password:
+                raise
+            # Sessão expirada de verdade: reloga UMA vez com a
+            # senha salva e prova de novo. Verificação humana
+            # sobe como erro próprio (tela no app), sem martelar.
+            self._relogged = True
+            self._diag("Sessão do painel recusada — relogando "
+                       "automaticamente com a senha salva")
+            try:
+                self.login(force=True)
+            except HumanVerificationRequired:
+                raise
+            except DeliveryError:
+                raise exc  # erro original: nada foi criado
+            return self._probe_auth_once(path)
+
+    def _probe_auth_once(self, path: str):
         """403-sem-cookie -> 200-com-cookie se resolve aqui.
 
         Cada variante é só GET de prova; escrita nenhuma acontece

@@ -15,12 +15,25 @@ PANEL = "https://starcontrole.top"
 API_BASE = f"{PANEL}/api/reseller-api/v1"
 LOJINHA = "https://xpro-lojinha.lihwilliannn.workers.dev"
 
-# Pacotes pré-pago (créditos) e pós-pago (R$ por conexão) da lojinha.
+# Pacotes pré-pago (créditos) da lojinha.
 PRE_CREDITS = {"pre1": 5, "pre2": 10, "pre3": 20, "pre4": 30}
-# Pós-pago/mensalista: chave canônica da lojinha é 'posN' (2026-12-14);
-# '1'..'4' seguem aceitos por compatibilidade com pedidos antigos.
-POS_VALUE = {"1": "7", "2": "6", "3": "5", "4": "4",
-             "pos1": "7", "pos2": "6", "pos3": "5", "pos4": "4"}
+# Mensalista (pós-pago) MODELO ÚNICO (decisão do Willian
+# 2026-12-15, sem planos): adesão única R$ 45 e R$ 6 por cliente
+# ativo/mês, vencimento dia 03. Cada cliente ativo libera até 3
+# telas/conexões no mesmo acesso: 1 ativo = R$ 6/mês = até 3
+# clientes assistindo (não é R$ 6 por tela).
+MENSALISTA_ADESAO = 45
+MENSALISTA_VALOR_ATIVO = 6
+MENSALISTA_CONEXOES_POR_ATIVO = 3
+# Chave nova é 'pos'/'mensalista'. As chaves antigas de pedido
+# ('1'..'4', 'pos1'..'pos4') seguem aceitas só como apelido de
+# compatibilidade e criam revenda NOVA já no modelo único R$ 6 —
+# nenhum cliente novo nasce em valor de plano antigo. Quem já
+# existe no Sigma com valor antigo não é alterado aqui (ver
+# mensalista.LEGACY_UNIT_VALUES e engine.deliver_reseller).
+POS_VALUE = {"pos": "6", "mensalista": "6",
+             "1": "6", "2": "6", "3": "6", "4": "6",
+             "pos1": "6", "pos2": "6", "pos3": "6", "pos4": "6"}
 MIN_CREATE_CREDITS = 10   # mínimo do formulário na conta do Willian
 POS_INITIAL_CREDITS = 100
 LIST_MONTHS = {"1": 1, "2": 2, "3": 3, "6": 6}

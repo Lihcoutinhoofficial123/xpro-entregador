@@ -22,7 +22,8 @@ from .errors import (DeliveryError, HumanVerificationRequired,
 from . import __version__
 from .app_rules import format_log_tail
 from .lojinha import Lojinha
-from .rules import (LIST_MONTHS, PANEL, POS_VALUE,
+from .mensalista import LEGACY_UNIT_VALUES
+from .rules import (LIST_MONTHS, MENSALISTA_ADESAO, PANEL, POS_VALUE,
                     PRE_CREDITS, POS_INITIAL_CREDITS, choose_package,
                     derive_user, format_customer_block, next_due_day3,
                     block_is_complete, norm, package_diag,
@@ -92,8 +93,13 @@ class Engine:
                          "senha redefinida, nada duplicado")
             self._adjust_once(oid, existing,
                               credits or POS_INITIAL_CREDITS)
-            return self._result(str(existing.get("username")), password,
-                                plan, credits, pos_value, reused=True)
+            # Cliente já existente NÃO muda de modelo aqui: nada
+            # reescreve membership_cost/observação dele. Se o valor
+            # gravado é do modelo antigo, a nota diz que foi mantido.
+            return self._result(
+                str(existing.get("username")), password,
+                plan, credits, pos_value, reused=True,
+                existing_unit=existing.get("membership_cost"))
 
         if not password:
             password = star_password()
@@ -139,7 +145,9 @@ class Engine:
                 "membership_credits_to_recharge": POS_INITIAL_CREDITS,
                 "membership_min_customers_to_charge": 0,
                 "membership_max_number_of_customers": 0,
-                "note": f"Pós-pago mensalista — R$ {pos_value},00/cliente",
+                "note": ("Pós-pago mensalista modelo único — "
+                         f"R$ {pos_value},00/cliente ativo "
+                         "(até 3 telas por cliente)"),
             })
         else:
             body["note"] = f"Pré-pago — pacote de {credits} créditos"
@@ -269,15 +277,34 @@ class Engine:
         self.state.set(marker, str(target))
 
     @staticmethod
-    def _result(username, password, plan, credits, pos_value, reused):
+    def _result(username, password, plan, credits, pos_value, reused,
+                existing_unit=None):
         if credits:
             note = f"Pré-pago {credits} créditos"
         else:
             due = next_due_day3()
-            note = (f"Pós-pago plano {str(plan).removeprefix('pos')} — "
-                    f"R$ {pos_value} por conexão, "
-                    f"vencimento {due.strftime('%d/%m/%Y')} às 23:30, "
+            venc = (f"vencimento {due.strftime('%d/%m/%Y')} às 23:30, "
                     "recorrência 30 dias, 100 créditos iniciais")
+            try:
+                existing_unit = int(float(str(existing_unit)
+                                          .replace(",", ".")))
+            except (TypeError, ValueError):
+                existing_unit = None
+            if reused and existing_unit in LEGACY_UNIT_VALUES:
+                # Antigo mantido exatamente como estava: sem
+                # migração e sem anunciar modelo único pra ele.
+                note = ("Pós-pago mensalista (modelo antigo mantido, "
+                        "sem alteração) — "
+                        f"R$ {existing_unit} por cliente ativo, {venc}")
+            elif reused and existing_unit is None:
+                note = ("Pós-pago mensalista — valor por cliente "
+                        f"ativo conforme cadastro existente, {venc}")
+            else:
+                note = ("Pós-pago mensalista modelo único — "
+                        f"adesão R$ {MENSALISTA_ADESAO}, "
+                        f"R$ {pos_value} por cliente ativo/mês "
+                        "(1 ativo = até 3 clientes/telas no mesmo "
+                        f"acesso), {venc}")
         return {"panel": PANEL, "u": username, "p": password,
                 "note": note, "reused": reused}
 
@@ -645,6 +672,23 @@ class Engine:
                             "Painel sendo atualizado — nova "
                             "tentativa em 10 min")
                     continue
+                if exc.step in ("api-auth", "sessao-expirada",
+                                "login"):
+                    # v38: sessão morta mesmo após relogin
+                    # automático — repetir variantes só aperta
+                    # o painel. Pausa longa e pede login, igual
+                    # à verificação humana.
+                    self.log(f"Sigma falhou ({exc.step}): {exc}")
+                    self.state.set_json(f"tentativas:{oid}", {
+                        "n": 0, "next": time.time() + LONG_PAUSE,
+                        "last": exc.step})
+                    self.state.set_json("notif_estado", {
+                        "erro": True,
+                        "texto": "Painel pede login — abra o Entregador",
+                        "at": int(time.time())})
+                    if self.on_human:
+                        self.on_human()
+                    break
                 if exc.step != "cloudflare":
                     self.log(f"Sigma falhou ({exc.step}): {exc}")
                     self._register_failure(oid, name, str(exc)[:90])
