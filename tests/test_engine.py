@@ -136,22 +136,48 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(sigma.reset[0]["username"], "revendedor")
         self.assertEqual(r["p"], sigma.reset[1])
 
-    def test_pos_pago(self):
+    def test_pos_pago_modelo_unico(self):
         sigma = FakeSigma()
-        r = self.engine(sigma).deliver_reseller(dict(ORDER, plan="1"))
-        self.assertIn("Pós-pago", r["note"])
+        r = self.engine(sigma).deliver_reseller(dict(ORDER, plan="pos"))
+        self.assertIn("modelo único", r["note"])
+        self.assertIn("adesão R$ 45", r["note"])
+        self.assertIn("R$ 6 por cliente ativo/mês", r["note"])
+        self.assertIn("1 ativo = até 3 clientes/telas", r["note"])
         self.assertEqual(sigma.rows[0]["credits"], 100)
-
-    def test_pos1_da_lojinha_e_mensalista_plano_1(self):
-        # Chave canônica da lojinha (2026-12-14): 'pos1' = mensalista
-        # plano 1, R$ 7 por cliente ativo, 100 créditos iniciais.
-        sigma = FakeSigma()
-        r = self.engine(sigma).deliver_reseller(dict(ORDER, plan="pos1"))
-        self.assertIn("Pós-pago plano 1", r["note"])
-        self.assertIn("R$ 7 por conexão", r["note"])
-        self.assertEqual(sigma.rows[0]["credits"], 100)
-        self.assertEqual(sigma.last_body["membership_cost"], "7")
+        self.assertEqual(sigma.last_body["membership_cost"], "6")
         self.assertEqual(sigma.last_body["membership_active"], "YES")
+        self.assertIn("R$ 6,00/cliente ativo",
+                      sigma.last_body["note"])
+
+    def test_chave_antiga_de_pedido_nasce_no_modelo_unico(self):
+        # Sem planos (2026-12-15): chave antiga de pedido é só
+        # apelido de compatibilidade; revenda NOVA sempre R$ 6.
+        for chave in ("1", "2", "3", "4",
+                      "pos1", "pos2", "pos3", "pos4", "mensalista"):
+            with self.subTest(chave=chave):
+                sigma = FakeSigma()
+                with tempfile.TemporaryDirectory() as tmp:
+                    eng = Engine(State(Path(tmp) / "s.db"), sigma,
+                                 Lojinha("secret", FakeHttp()))
+                    r = eng.deliver_reseller(
+                        dict(ORDER, id=f"ord-{chave}", plan=chave))
+                self.assertEqual(
+                    sigma.last_body["membership_cost"], "6")
+                self.assertIn("modelo único", r["note"])
+                self.assertNotIn("plano", r["note"].lower())
+
+    def test_cliente_antigo_existente_nao_muda_de_modelo(self):
+        # Já existe no Sigma com valor do modelo antigo: reaproveita
+        # sem criar outra, sem reescrever o valor dele e sem
+        # anunciar modelo único pra ele.
+        sigma = FakeSigma([{"id": 1, "username": "revendedor",
+                            "credits": 100, "membership_cost": 7}])
+        r = self.engine(sigma).deliver_reseller(
+            dict(ORDER, plan="pos"))
+        self.assertEqual(sigma.created, 0)
+        self.assertEqual(sigma.rows[0]["membership_cost"], 7)
+        self.assertIn("modelo antigo mantido", r["note"])
+        self.assertIn("R$ 7 por cliente ativo", r["note"])
 
     def test_lista_retry_nao_duplica(self):
         sigma = FakeSigma()

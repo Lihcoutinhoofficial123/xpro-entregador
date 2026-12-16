@@ -1,9 +1,15 @@
-"""Mensalista automático: leitura, snapshot e ciclo dia 03."""
+"""Mensalista automático: leitura, snapshot e ciclo dia 03.
+
+Modelo único (2026-12-15): adesão R$ 45, R$ 6/cliente ativo/mês,
+dia 03; 1 ativo = até 3 clientes/telas no mesmo acesso. Cliente
+antigo com valor legado gravado é mantido, nunca migrado sozinho.
+"""
 import unittest
 from datetime import date, datetime
 
 from entregador.mensalista import (
-    close_cycle, confirm_renewal, count_active_customers, is_mensalista,
+    ADESAO, CONNECTIONS_PER_ACTIVE, UNIT_VALUE, close_cycle,
+    confirm_renewal, count_active_customers, is_mensalista,
     mark_overdue, note_value, read_snapshots, register_payment,
     snapshot_from_row)
 
@@ -15,9 +21,10 @@ def row(**kw):
             "email": "r1@x.com", "whatsapp": "5566999999999",
             "membership_active": "YES",
             "membership_type": "PER_ACTIVE_CUSTOMER",
-            "membership_cost": 7, "active_customers": 3,
+            "membership_cost": 6, "active_customers": 3,
             "membership_expiry_date": "2027-01-03", "status": "ACTIVE",
-            "note": "Pós-pago mensalista — R$ 7/cliente"}
+            "note": "Pós-pago mensalista modelo único — "
+                    "R$ 6/cliente ativo"}
     base.update(kw)
     return base
 
@@ -30,13 +37,36 @@ class LeituraTest(unittest.TestCase):
         self.assertTrue(is_mensalista({"membership_type":
                                        "PER_ACTIVE_CUSTOMER"}))
 
+    def test_modelo_unico_constantes(self):
+        self.assertEqual((ADESAO, UNIT_VALUE,
+                          CONNECTIONS_PER_ACTIVE), (45, 6, 3))
+
     def test_snapshot_ok_e_valor(self):
         snap = snapshot_from_row(row(), CYCLE)
         self.assertEqual(snap.needs_review, "")
-        self.assertEqual(snap.amount, 21)
+        self.assertEqual(snap.modelo, "unico")
+        self.assertEqual(snap.amount, 18)  # 3 ativos x R$ 6
+
+    def test_cliente_antigo_legado_e_mantido_sem_migrar(self):
+        # Valor antigo gravado no Sigma continua valendo pra quem
+        # já estava nele: cobra no valor dele, não vira R$ 6.
+        for legado, total in ((7, 21), (5, 15), (4, 12)):
+            snap = snapshot_from_row(
+                row(membership_cost=legado,
+                    note=f"Pós-pago mensalista — R$ {legado}/cliente"),
+                CYCLE)
+            self.assertEqual(snap.needs_review, "", legado)
+            self.assertEqual(snap.modelo, "legado")
+            self.assertEqual(snap.amount, total)
+
+    def test_um_ativo_tres_telas_conta_um(self):
+        # 1 cliente ativo com 3 conexões/telas = 1 ativo = R$ 6,
+        # nunca 3 ativos/R$ 18 por esse cliente.
+        customers = [{"id": 1, "status": "ACTIVE", "connections": 3}]
+        self.assertEqual(count_active_customers(customers, CYCLE), 1)
 
     def test_divergencia_campo_x_observacao(self):
-        snap = snapshot_from_row(row(membership_cost=6), CYCLE)
+        snap = snapshot_from_row(row(membership_cost=7), CYCLE)
         self.assertIn("divergente", snap.needs_review)
 
     def test_sem_ativos_no_campo_vai_pra_revisao(self):
@@ -45,10 +75,12 @@ class LeituraTest(unittest.TestCase):
         snap = snapshot_from_row(r, CYCLE)
         self.assertIn("ativos", snap.needs_review)
 
-    def test_valor_fora_dos_planos(self):
+    def test_valor_fora_do_modelo_unico_e_legado(self):
         snap = snapshot_from_row(
             row(membership_cost=9, note="R$ 9/cliente"), CYCLE)
-        self.assertIn("fora dos planos", snap.needs_review)
+        self.assertIn("fora do modelo único/legado",
+                      snap.needs_review)
+        self.assertEqual(snap.modelo, "")
 
     def test_read_snapshots_so_mensalistas(self):
         class Sigma:
@@ -60,7 +92,7 @@ class LeituraTest(unittest.TestCase):
         self.assertEqual([s.username for s in snaps], ["revenda1"])
 
     def test_note_value(self):
-        self.assertEqual(note_value("Pós-pago mensalista — R$ 5/cliente"), 5)
+        self.assertEqual(note_value("Pós-pago mensalista — R$ 6/cliente"), 6)
         self.assertIsNone(note_value("sem valor"))
 
     def test_count_active_customers(self):
@@ -90,15 +122,15 @@ class CicloTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         item = next(iter(items.values()))
         self.assertEqual(item.state, "charged")
-        self.assertEqual(item.snap.amount, 21)
+        self.assertEqual(item.snap.amount, 18)
 
     def test_pagamento_ok_enfileira_uma_renovacao(self):
         item = next(iter(self.items(row()).values()))
-        out = register_payment(item, 21, "pix1",
+        out = register_payment(item, 18, "pix1",
                                datetime(2027, 1, 3, 10, 0))
         self.assertIn("ok", out)
         self.assertEqual(item.state, "renewal_queued")
-        out2 = register_payment(item, 21, "pix1",
+        out2 = register_payment(item, 18, "pix1",
                                 datetime(2027, 1, 3, 10, 1))
         self.assertIn("duplicado", out2)
 
@@ -114,7 +146,7 @@ class CicloTest(unittest.TestCase):
         item = next(iter(self.items(row()).values()))
         self.assertTrue(mark_overdue(item, datetime(2027, 1, 3, 23, 31)))
         self.assertEqual(item.state, "overdue")
-        out = register_payment(item, 21, "pix2",
+        out = register_payment(item, 18, "pix2",
                                datetime(2027, 1, 4, 9, 0))
         self.assertIn("ok", out)
         self.assertEqual(item.renewal_task["reason"], "paid_late")
@@ -153,7 +185,7 @@ class CorrecoesNemotronTest(unittest.TestCase):
         self.assertEqual(count_active_customers(customers, CYCLE), 2)
 
     def test_observacao_com_centavos_diverge(self):
-        snap = snapshot_from_row(row(note="R$ 7,50/cliente"), CYCLE)
+        snap = snapshot_from_row(row(note="R$ 6,50/cliente"), CYCLE)
         self.assertIn("divergente", snap.needs_review)
 
     def test_snapshot_duplicado_divergente_revisao(self):
