@@ -31,6 +31,9 @@ from entregador.app_rules import (BATTERY_ASK, BATTERY_INTENTS,
                                   log_failure_message, log_secret,
                                   merge_fields)
 from entregador.engine import Engine
+from entregador.gmail_trigger import (STATE_FILE, WAKE_FILE,
+                                      gmail_proven, listener_enabled,
+                                      read_signal)
 from entregador.lojinha import Lojinha
 from entregador.rules import PANEL
 from entregador.session import (PanelSession, parse_cookie_header,
@@ -154,6 +157,15 @@ class EntregadorApp(App):
             btn.bind(on_press=fn)
             actions.add_widget(btn)
         root.add_widget(actions)
+
+        # v41: gatilho Gmail — botão/status da permissão especial.
+        # Sem liberar, nada quebra: a fila segue a cada 5s.
+        self.gmail_btn = button(
+            "Acordar pelo Gmail: conferindo…", bg=GREY, height=50)
+        self.gmail_btn.bind(on_press=self.on_gmail_trigger)
+        root.add_widget(self.gmail_btn)
+        Clock.schedule_once(
+            lambda _dt: self._refresh_gmail_button(), 0.6)
 
         root.add_widget(Label(text="ATIVIDADE", font_size=12, bold=True,
                               color=SILVER, size_hint_y=None, height=20,
@@ -524,6 +536,77 @@ class EntregadorApp(App):
         except Exception:
             self._set_status(BATTERY_MANUAL, RED)
 
+    # --- gatilho Gmail v41 ---
+    def _gmail_enabled(self) -> bool:
+        try:
+            from jnius import autoclass
+            activity = autoclass(
+                "org.kivy.android.PythonActivity").mActivity
+            setting = autoclass("android.provider.Settings$Secure") \
+                .getString(activity.getContentResolver(),
+                           "enabled_notification_listeners")
+            return listener_enabled(setting)
+        except Exception:
+            return False
+
+    def _gmail_is_proven(self) -> bool:
+        return gmail_proven(
+            self.state.get("gmail_trigger_proven"),
+            read_signal(self.user_data_dir, STATE_FILE))
+
+    def _refresh_gmail_button(self):
+        try:
+            if self._gmail_is_proven():
+                self.gmail_btn.text = \
+                    "Acordar pelo Gmail: liberado e provado ✓"
+                self.gmail_btn.background_color = GREEN
+            elif self._gmail_enabled():
+                self.gmail_btn.text = (
+                    "Acordar pelo Gmail: liberado — "
+                    "aguardando 1ª notificação")
+                self.gmail_btn.background_color = GREY
+            else:
+                self.gmail_btn.text = \
+                    "Acordar pelo Gmail: não liberado (toque aqui)"
+                self.gmail_btn.background_color = GREY
+        except Exception:
+            pass  # status é enfeite: polling manda sem ele
+
+    def on_gmail_trigger(self, _btn):
+        """Abre o acesso a notificações do Android. É só gatilho
+        por pacote do Gmail: o app não lê e-mail nem conteúdo.
+        Se cair em 'configurações restritas' (APK por fora),
+        orienta o caminho manual sem travar a vigia."""
+        self._save_fields()
+        if self._gmail_enabled():
+            self._set_status(
+                "Gmail já liberado — notificação dele acorda a "
+                "fila na hora", GREEN)
+            self._refresh_gmail_button()
+            return
+        try:
+            from jnius import autoclass
+            activity = autoclass(
+                "org.kivy.android.PythonActivity").mActivity
+            intent = autoclass("android.content.Intent")(
+                "android.settings."
+                "ACTION_NOTIFICATION_LISTENER_SETTINGS")
+            activity.startActivity(intent)
+            self._set_status(
+                "Libera o XPRO Entregador aí — é só gatilho do "
+                "Gmail, não lê e-mail. Se der 'restrito': "
+                "Informações do app → ⋮ → Permitir configurações "
+                "restritas, e volta aqui", RED)
+            self.state.log(
+                "Tela de acesso a notificações aberta pro "
+                "gatilho Gmail")
+        except Exception as exc:
+            self._set_status(
+                "Não abriu as configurações — fila segue a cada "
+                "5s sem o gatilho", RED)
+            self.state.log(
+                f"Abrir acesso a notificações falhou: {exc}")
+
     def on_pause(self):
         # Minimizar/fechar da tela NÃO desliga a vigia (serviço roda).
         return True
@@ -531,6 +614,7 @@ class EntregadorApp(App):
     def on_resume(self):
         # v26: voltar pra tela também sincroniza com o serviço.
         self._sync_ui_with_service("volta")
+        self._refresh_gmail_button()
         self.refresh_log()
         if self.state.get("needs_human") == "1" and self.running:
             self._set_status("Painel pede login — toque em Abrir painel",
@@ -569,9 +653,29 @@ class EntregadorApp(App):
             except Exception as exc:
                 errors += 1
                 engine.log(f"Erro na vigia: {exc}")
-            # v40: fallback da tela usa o mesmo ritmo do serviço:
-            # 5s ligado; erro/offline cai no backoff, sem martelar.
-            time.sleep(poll_delay(errors))
+            # v40/v41: fallback da tela usa o mesmo ritmo do
+            # serviço: 5s sem prova, 30s com Gmail provado, sono
+            # interrompível pela notificação do Gmail; erro/
+            # offline cai no backoff, sem martelar.
+            delay = poll_delay(errors, self._gmail_is_proven())
+            wake_seen = read_signal(self.user_data_dir, WAKE_FILE)
+            end = time.time() + delay
+            while time.time() < end and self.running \
+                    and gen == self._loop_gen:
+                wake = read_signal(self.user_data_dir, WAKE_FILE)
+                if wake and wake != wake_seen:
+                    if self.state.get(
+                            "gmail_trigger_proven") != "1":
+                        self.state.set("gmail_trigger_proven", "1")
+                        self.state.set(
+                            "gmail_trigger_proven_at",
+                            str(int(time.time())))
+                        engine.log(
+                            "Gatilho Gmail provado — notificação "
+                            "acordou a fila; fallback espaça "
+                            "pra 30s")
+                    break
+                time.sleep(min(1.0, end - time.time()))
         if gen == self._loop_gen:
             engine.log("Entregador desligado")
 

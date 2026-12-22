@@ -17,6 +17,8 @@ from pathlib import Path
 
 from entregador.background import crash_wait, poll_delay, should_run
 from entregador.engine import Engine
+from entregador.gmail_trigger import (STATE_FILE, WAKE_FILE,
+                                      gmail_proven, read_signal)
 from entregador.lojinha import Lojinha
 from entregador.rules import PANEL
 from entregador.sigma import SigmaClient
@@ -160,6 +162,15 @@ def main():
                 and _safe(lambda: state.get("service_gen"), "") == gen)
 
     wake_seen = [_safe(lambda: state.get("queue_wake_at"), "")]
+    # v41: sinal do listener Gmail (arquivo no filesDir). O valor
+    # inicial é o que já existia ao ligar — só despertar NOVO
+    # conta como prova e acorda a fila.
+    gmail_wake_seen = [read_signal(db.parent, WAKE_FILE)]
+
+    def gmail_is_proven() -> bool:
+        return gmail_proven(
+            _safe(lambda: state.get("gmail_trigger_proven"), "0"),
+            read_signal(db.parent, STATE_FILE))
 
     def sleep_interruptible(seconds: float) -> None:
         end = time.time() + seconds
@@ -169,6 +180,22 @@ def main():
             wake = _safe(lambda: state.get("queue_wake_at"), "")
             if wake and wake != wake_seen[0]:
                 wake_seen[0] = wake
+                return
+            # v41: notificação do Gmail acordou — confere a fila
+            # na hora e marca a prova (fallback pode espaçar).
+            gmail_wake = read_signal(db.parent, WAKE_FILE)
+            if gmail_wake and gmail_wake != gmail_wake_seen[0]:
+                gmail_wake_seen[0] = gmail_wake
+                if _safe(lambda: state.get(
+                        "gmail_trigger_proven"), "0") != "1":
+                    _safe(lambda: state.set(
+                        "gmail_trigger_proven", "1"))
+                    _safe(lambda: state.set(
+                        "gmail_trigger_proven_at",
+                        str(int(time.time()))))
+                    _safe(lambda: state.log(
+                        "Gatilho Gmail provado — notificação "
+                        "acordou a fila; fallback espaça pra 30s"))
                 return
             time.sleep(min(1.0, end - time.time()))
 
@@ -261,9 +288,20 @@ def main():
                     engine_session_at)
                 _safe(lambda: state.set("needs_human", "0"))
                 errors = 0
-                # v40: 5s só ligado e sem painel aberto; o sono é
-                # interrompível ao desligar/trocar geração/login novo.
-                sleep_interruptible(poll_delay(0))
+                # v41: listener desconectou depois da prova =
+                # prova cai e o ritmo volta pros 5s na hora.
+                proven = gmail_is_proven()
+                if not proven and _safe(lambda: state.get(
+                        "gmail_trigger_proven"), "0") == "1":
+                    _safe(lambda: state.set(
+                        "gmail_trigger_proven", "0"))
+                    _safe(lambda: state.log(
+                        "Gatilho Gmail desconectado — fila volta "
+                        "a conferir a cada 5s"))
+                # v40/v41: 5s sem prova, 30s com Gmail provado;
+                # sono interrompível ao desligar/trocar geração/
+                # login novo/notificação do Gmail.
+                sleep_interruptible(poll_delay(0, proven))
             except Exception as exc:
                 errors += 1
                 _safe(lambda: state.log(

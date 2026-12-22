@@ -137,3 +137,24 @@ o serviço não provar vida). Teto teórico ligado 24h: antes
 requisição. Sem long-poll/ETag: o cliente atual não tem esse
 contrato confirmado com a lojinha, então não foi inventado.
 Mesmo package/assinatura, caches v39 preservados.
+
+## v41 — gatilho Gmail + rota de créditos provada
+Modelo dual do Willian: notificação do Gmail só acorda a vigia
+pra conferir a fila; a fila manda, com anti-duplicação.
+`GmailWakeListener` (NotificationListenerService) aceita só o
+pacote `com.google.android.gm`, não lê título/texto/extras, não
+usa credencial, debounce de 15s e sinal atômico em arquivo.
+Botão/status "Acordar pelo Gmail" na tela abre o acesso a
+notificações. Sem liberar/provar/desconectado: fila a cada 5s.
+Provado por notificação real + listener conectado: fallback
+30s + despertar imediato. Erro/offline mantém backoff.
+Créditos de revenda: `POST /resellers/{id}/remove-credits`
+(provada no aparelho 2026-12-22, saldo 10→5) é a primeira
+candidata e fica em cache persistente; PATCH de edição e busca
+no bundle continuam reservas, sem apagar rota antiga. Detalhes
+do cliente: `/customers/{id}` primeiro (provada), linha
+completa para nela; sondagens antigas são reserva.
+Mesmo package/assinatura/dados. Falta provar no aparelho:
+instalar por cima sem desinstalar, liberar o acesso a
+notificações, e-mail de teste acordando a fila e teste grátis
+medindo pedido→entrega.

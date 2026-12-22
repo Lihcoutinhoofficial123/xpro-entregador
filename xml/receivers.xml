@@ -4,6 +4,11 @@
         <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
     </intent-filter>
 </receiver>
+<service android:name="com.xpro.xproentregador.GmailWakeListener" android:label="XPRO Entregador — acordar pelo Gmail" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" android:exported="true">
+    <intent-filter>
+        <action android:name="android.service.notification.NotificationListenerService" />
+    </intent-filter>
+</service>
 <receiver android:name="com.xpro.xproentregador.NotificationDismissReceiver" android:enabled="true" android:exported="false">
     <intent-filter>
         <action android:name="com.xpro.xproentregador.NOTIF_DISMISSED" />

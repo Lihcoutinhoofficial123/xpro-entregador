@@ -253,7 +253,9 @@ class TestV33(unittest.TestCase):
                 current=10, target=5)
         self.assertEqual(
             sigma.posts,
-            [("PATCH", "/resellers/VdWXEza13q",
+            [("POST", "/resellers/VdWXEza13q/remove-credits",
+              {"credits": 5}),
+             ("PATCH", "/resellers/VdWXEza13q",
               {"username": "eu3419", "credit_balance": 5}),
              ("PATCH", "/resellers/VdWXEza13q",
               {"username": "eu3419", "balance": 5}),
@@ -315,7 +317,9 @@ class TestV33(unittest.TestCase):
         sigma2 = FakeSigma(bundle=bundle)
         paths2 = [c["path"] for c in
                   sigma2._credit_candidates("remove")]
-        self.assertEqual(paths2, [])
+        # v41: só a rota provada no aparelho sobra.
+        self.assertEqual(paths2,
+                         ["/resellers/{id}/remove-credits"])
 
 
 if __name__ == "__main__":

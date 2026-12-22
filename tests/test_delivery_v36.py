@@ -201,8 +201,8 @@ class TestV36(unittest.TestCase):
         self.assertTrue(fulfill["emailBuyer"])
         diag = "\n".join(sigma.diag)
         self.assertIn("saldo conferido: 5", diag)
-        self.assertIn("Chunk lido: Resellers-a1b2c3.js",
-                      diag)
+        # v41: rota provada entrega de primeira, sem chunk.
+        self.assertNotIn("Chunk lido:", diag)
         self.assertIn(
             "Candidata: POST /resellers/{id}/remove-credits",
             diag)

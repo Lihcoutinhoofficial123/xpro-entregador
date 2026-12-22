@@ -187,7 +187,10 @@ class TestV35(unittest.TestCase):
         sigma = FakeSigma(bundle=bundle)
         paths = [c["path"] for c in sigma._credit_candidates(
             "remove", target=5, username="eu3419")]
-        self.assertEqual(paths[0], "/resellers/{id}/credits")
+        # v41: provada primeiro; concatenação do modal é reserva.
+        self.assertEqual(paths[0],
+                         "/resellers/{id}/remove-credits")
+        self.assertIn("/resellers/{id}/credits", paths)
         result, _http = run_engine(sigma)
         self.assertEqual(result, 1)
         self.assertEqual(sigma.rows[0]["credits"], 5)

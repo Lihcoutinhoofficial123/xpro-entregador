@@ -48,9 +48,14 @@ class FakeSession:
         if url.endswith("/api/servers"):
             return Resp(200, {"data": [
                 {"id": 1, "name": "STAR PLAY - IPTV"}]})
-        if url.endswith("/api/customers/5/details"):
+        if url.endswith("/api/customers/5/details") or \
+                url.endswith("/api/customers/5"):
             return Resp(200, {"data": {
-                "id": 5, "username": "cli1",
+                "id": 5, "username": "cli1", "password": "p1",
+                "connections": 1, "status": "ACTIVE",
+                "created_at": "2026-12-22",
+                "expires_at": "2026-12-22", "server_id": 1,
+                "package_id": 2,
                 "message": "🚀 BEM-VINDO À STARPLAY\n"
                            "⚡ STAR PLAY — SUA TV COMPLETA! ⚡"}})
         return Resp(404, {"message": "not found"})

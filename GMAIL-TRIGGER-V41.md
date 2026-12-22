@@ -90,3 +90,10 @@ acesso, mandar e-mail de teste para a conta do aparelho e medir
 notificação→consulta da fila; depois um teste grátis limpo com
 número fictício medindo pedido→entrega. Só então marcar
 `gmail_trigger_proven=1` e espaçar o fallback.
+
+## Implementado na v41 (2026-12-22)
+Listener Java, manifesto, sinal em arquivo, botão/status,
+ritmo híbrido 5s/30s com prova e queda ao desconectar,
+testes unitários do filtro/debounce/prova. Prova no aparelho
+continua pendente: liberar acesso, notificação real acordando
+a fila e teste grátis medindo tempo.

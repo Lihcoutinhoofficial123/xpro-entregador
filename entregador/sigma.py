@@ -175,6 +175,12 @@ class SigmaClient:
             "routes": list(self._routes)[:160],
             "route_cache": dict(self._route_cache),
             "details_route": self._details_route,
+            # v41: rota de créditos provada (saldo conferido)
+            # sobrevive a remontar o cliente — primeira da fila.
+            "credit_routes": {
+                str(k): [v[0], v[1]]
+                for k, v in self._credit_route_ok.items()
+                if isinstance(v, (tuple, list)) and len(v) == 2},
         })
         self._cache_write(data)
 
@@ -207,6 +213,16 @@ class SigmaClient:
                 if isinstance(v, str) and v.startswith("/")}
         if isinstance(data.get("details_route"), str):
             self._details_route = data["details_route"]
+        credit_routes = data.get("credit_routes")
+        if isinstance(credit_routes, dict):
+            for action, route in credit_routes.items():
+                if action in ("add", "remove") and isinstance(
+                        route, (list, tuple)) and len(route) == 2 \
+                        and str(route[0]).upper() in (
+                            "POST", "PUT", "PATCH") \
+                        and str(route[1]).startswith("/"):
+                    self._credit_route_ok[action] = (
+                        str(route[0]).upper(), str(route[1]))
         mode = data.get("auth_mode")
         if mode and (self.token or self.tokens
                      or self.export_cookies()):
@@ -219,6 +235,19 @@ class SigmaClient:
                 f"Cache Sigma v39: auth {mode} base "
                 f"{self.base or '/'} rotas={len(routes)} "
                 "— sem reprovar sessão nem baixar bundle")
+
+    def _credit_route_persist(self, action: str, method: str,
+                              path: str) -> None:
+        """Guarda a rota de créditos que mexeu o saldo certo,
+        no processo e no cache persistente (v41)."""
+        self._credit_route_ok[action] = (method, path)
+        data = self._cache_read()
+        routes = data.get("credit_routes")
+        if not isinstance(routes, dict):
+            routes = {}
+        routes[action] = [method, path]
+        data["credit_routes"] = routes
+        self._cache_write(data)
 
     def _cache_invalidate_auth(self) -> None:
         self._auth_proved = False
@@ -2118,18 +2147,37 @@ class SigmaClient:
                 found[key] = cand
         return list(found.values())
 
+    # v41: rota provada no aparelho em 2026-12-22 (compra real
+    # de revenda pre1): POST /resellers/{id}/remove-credits
+    # tirou o excedente e o saldo conferiu 10→5. É a PRIMEIRA
+    # candidata; PATCH de edição e busca no bundle continuam
+    # como reservas, sem apagar nenhuma rota antiga.
+    _CREDIT_PROVEN_ROUTE = {
+        "remove": ("POST", "/resellers/{id}/remove-credits"),
+    }
+
     def _credit_candidates(self, action: str,
                            target: int | None = None,
-                           username: str | None = None
+                           username: str | None = None,
+                           discover: bool = True
                            ) -> list[dict]:
-        if not self._bundle_texts:
+        self._cache_load()
+        if discover and not self._bundle_texts:
             try:
                 self.discover_routes()
             except Exception:
                 pass
         by_key: dict[tuple, dict] = {}
+        proven = self._CREDIT_PROVEN_ROUTE.get(action)
+        if proven:
+            by_key[proven] = {
+                "method": proven[0], "path": proven[1],
+                "amount_keys": [], "type_key": None,
+                "type_value": None, "id_key": None,
+                "source": "provada-v41", "score": 1000,
+                "neutral": False}
         ok = self._credit_route_ok.get(action)
-        if ok:
+        if ok and ok not in by_key:
             by_key[ok] = {"method": ok[0], "path": ok[1],
                           "amount_keys": [], "type_key": None,
                           "type_value": None, "id_key": None,
@@ -2402,9 +2450,13 @@ class SigmaClient:
         tried: set[tuple] = set()
         last = None
         for phase in range(2):
+            # v41: fase 1 sem baixar bundle — rota provada
+            # primeiro, PATCH de edição de reserva. Bundle só
+            # entra na fase 2, se as conhecidas falharem.
             candidates = [c for c in self._credit_candidates(
                               action, target=target,
-                              username=username)
+                              username=username,
+                              discover=phase > 0)
                           if (c["method"], c["path"],
                               c.get("variant")) not in tried]
             # v36 log sem corte: linha longa trunca em 220 no
@@ -2427,7 +2479,9 @@ class SigmaClient:
                 for path, reason in self._credit_rejected[:16]:
                     self._diag(f"Rejeitado: {path} ({reason})")
             if not candidates:
-                if phase == 0 and self._fetch_credit_chunks():
+                if phase == 0:
+                    # Fase 2 descobre o bundle e caça a rota.
+                    self._fetch_credit_chunks()
                     continue
                 break
             for cand in candidates:
@@ -2489,9 +2543,9 @@ class SigmaClient:
                                     username)
                                 saldo = row_credits(fresh or {})
                                 if saldo == target:
-                                    self._credit_route_ok[
-                                        action] = (
-                                        method, cand["path"])
+                                    self._credit_route_persist(
+                                        action, method,
+                                        cand["path"])
                                     self._diag(
                                         "Créditos ajustados via "
                                         f"{method} {cand['path']} "
@@ -2603,8 +2657,8 @@ class SigmaClient:
                     fresh = self.find_reseller(username)
                     saldo = row_credits(fresh or {})
                     if saldo == target:
-                        self._credit_route_ok[action] = (
-                            method, cand["path"])
+                        self._credit_route_persist(
+                            action, method, cand["path"])
                         self._diag(
                             f"Créditos ajustados via {method} "
                             f"{cand['path']} ({cand['source']}) "
@@ -2625,7 +2679,9 @@ class SigmaClient:
                         f"{target}) via {method} "
                         f"{cand['path']} — parei sem empilhar "
                         "ajuste, NÃO entreguei")
-            if phase == 0 and self._fetch_credit_chunks():
+            if phase == 0:
+                # Conhecidas falharam: fase 2 com bundle/chunks.
+                self._fetch_credit_chunks()
                 continue
             break
         if last is not None and last.status not in (404, 405):
@@ -2834,15 +2890,18 @@ class SigmaClient:
             "Criação do cliente não fechou após adaptar campos")
 
     def _details_candidates(self, cid) -> list[str]:
-        """Rotas de detalhes: primeiro as do mapa do bundle
-        (a chamada real que a tela Detalhes do Cliente faz),
-        depois os nomes prováveis. Só leitura, teto de 10."""
+        """Rotas de detalhes: v41 — /customers/{id} primeiro,
+        provada no aparelho (log 2026-12-22: respondeu com a
+        linha completa; details/detail/playlist/message só
+        gastavam ~3,2s sondando 404/formato). As antigas
+        continuam de reserva se a provada falhar/vier vazia.
+        Só leitura, teto de 10."""
         self._cache_load()
-        out: list[str] = []
-        if self._details_route:
+        out: list[str] = [f"/customers/{cid}"]
+        if self._details_route and \
+                self._details_route != "/customers/{id}":
             out.append(self._details_route.replace(
                 "{id}", str(cid)))
-            return out
         for route in self.discover_routes():
             if "{id}" not in route:
                 continue
@@ -2856,12 +2915,14 @@ class SigmaClient:
                 path = path[4:]
             if path not in out:
                 out.append(path)
-        # Rota com details/playlist/message na frente: é onde o
-        # bloco verbatim mora; a linha pura vem depois.
-        out.sort(key=lambda p: 0 if any(
+        # Reservas: details/playlist/message antes das demais,
+        # mas a provada /customers/{id} fica pinada em primeiro.
+        head, tail = out[:1], out[1:]
+        tail.sort(key=lambda p: 0 if any(
             w in p.lower() for w in
             ("detail", "detalhe", "playlist", "message",
              "mensagem", "share", "copy", "template")) else 1)
+        out = head + tail
         for path in (f"/customers/{cid}/details",
                      f"/customers/{cid}/detail",
                      f"/customers/{cid}/playlist",
@@ -2939,6 +3000,19 @@ class SigmaClient:
                 if template != self._details_route:
                     self._details_route = template
                     self._cache_save()
+                return merged
+            if path == f"/customers/{cid}" and len(node) >= 8 \
+                    and merged.get("username"):
+                # v41: linha completa da rota provada basta —
+                # entrega montada já provada no aparelho; sondar
+                # details/playlist/message só gastava ~3,2s.
+                # Linha fina (<8 chaves) continua nas reservas.
+                if self._details_route != "/customers/{id}":
+                    self._details_route = "/customers/{id}"
+                    self._cache_save()
+                self._diag(
+                    "Detalhes pela rota provada "
+                    f"{self.base}{path} — sem sondar reservas")
                 return merged
         return best
 

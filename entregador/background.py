@@ -7,6 +7,7 @@ rede e quando a vigia deve estar de pé.
 from __future__ import annotations
 
 CHECK_INTERVAL = 5           # v40: fila a cada 5s, só com vigia ligada
+GMAIL_FALLBACK = 30          # v41: só com gatilho Gmail provado
 BACKOFF_STEPS = (15, 30, 60, 120, 300)  # erro/offline: teto 5 min
 HEARTBEAT_STALE = 120        # sem batimento há 2 min = serviço caído
 
@@ -19,15 +20,22 @@ def backoff_delay(consecutive_errors: int) -> int:
     return BACKOFF_STEPS[idx]
 
 
-def poll_delay(consecutive_errors: int = 0) -> int:
+def poll_delay(consecutive_errors: int = 0,
+               gmail_proven: bool = False) -> int:
     """Intervalo único da fila (serviço e fallback da tela).
 
     Normal: 5s para o pedido não esperar até 30s só para ser
-    visto. Erro/offline: backoff 15s→5min, sem busy loop e sem
-    martelar a Cloudflare. Desligado/painel aberto nem chega aqui:
-    os loops param/esperam antes de consultar a fila.
+    visto. v41: com gatilho Gmail provado (notificação real
+    acordando a fila + listener conectado), o fallback espaça
+    pra 30s e o Gmail acorda na hora — sem prova/desconectado
+    volta pros 5s sozinho. Erro/offline: backoff 15s→5min manda
+    nos dois modos, sem busy loop e sem martelar a Cloudflare.
+    Desligado/painel aberto nem chega aqui: os loops param/
+    esperam antes de consultar a fila.
     """
-    return backoff_delay(consecutive_errors)
+    if consecutive_errors > 0:
+        return backoff_delay(consecutive_errors)
+    return GMAIL_FALLBACK if gmail_proven else CHECK_INTERVAL
 
 
 def service_alive(heartbeat_at: float, now: float) -> bool:

@@ -144,7 +144,9 @@ class TestV34(unittest.TestCase):
         sigma = FakeSigma()
         paths = [c["path"] for c in
                  sigma._credit_candidates("remove")]
-        self.assertEqual(paths, ["/resellers/{id}/credits"])
+        self.assertEqual(paths, [
+            "/resellers/{id}/remove-credits",
+            "/resellers/{id}/credits"])
         for fora in ("/credit-purchase",
                      "/billing/credit-orders",
                      "/billing/domain-registration-credits",

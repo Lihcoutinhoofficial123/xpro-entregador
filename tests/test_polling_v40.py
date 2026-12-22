@@ -26,9 +26,11 @@ class TestPollingV40(unittest.TestCase):
     def test_servico_e_fallback_usam_mesmo_ritmo(self):
         service = (ROOT / "service.py").read_text(encoding="utf-8")
         main = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn("sleep_interruptible(poll_delay(0))", service)
+        self.assertIn(
+            "sleep_interruptible(poll_delay(0, proven))", service)
         self.assertIn("sleep_interruptible(poll_delay(errors))", service)
-        self.assertIn("time.sleep(poll_delay(errors))", main)
+        self.assertIn(
+            "poll_delay(errors, self._gmail_is_proven())", main)
         # Login Sigma recusado continua protegido em 30s: acelerar
         # a fila não pode virar martelada de login no painel.
         self.assertEqual(main.count("time.sleep(30)"), 2)
