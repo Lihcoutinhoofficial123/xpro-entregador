@@ -44,6 +44,14 @@ class Engine:
                  should_continue: Callable[[], bool] | None = None,
                  on_error: Callable[[str], None] | None = None):
         self.state, self.sigma, self.lojinha = state, sigma, lojinha
+        # v39: liga cache persistente do Sigma ao SQLite.
+        try:
+            if getattr(sigma, "cache_get", None) is None:
+                sigma.cache_get = lambda k: state.get_json(k)
+            if getattr(sigma, "cache_set", None) is None:
+                sigma.cache_set = lambda k, v: state.set_json(k, v)
+        except Exception:
+            pass
         self.on_log = on_log or (lambda _m: None)
         self.on_human = on_human
         # Desligar para de verdade: conferido antes de CADA pedido.
@@ -309,6 +317,93 @@ class Engine:
                 "note": note, "reused": reused}
 
     # --- lista / teste ---
+    _CATALOG_KEY = "sigma_catalog_cache_v39"
+    _CATALOG_TTL = 24 * 3600
+
+    def _catalog_load(self, months: int, trial: bool):
+        try:
+            data = self.state.get_json(self._CATALOG_KEY) or {}
+            if data.get("email") != \
+                    (self.sigma.email or "").strip().lower():
+                return None
+            if self.sigma.base and data.get("base") not in \
+                    (None, self.sigma.base):
+                return None
+            key = "trial" if trial else f"meses:{months}"
+            item = (data.get("packages") or {}).get(key) or {}
+            if time.time() - float(item.get("at") or 0) > \
+                    self._CATALOG_TTL:
+                return None
+            server, package = data.get("server"), item.get("package")
+            if not isinstance(server, dict) or \
+                    not isinstance(package, dict):
+                return None
+            if row_id(server) is None or row_id(package) is None:
+                return None
+            if "star" not in norm(row_name(server)):
+                return None
+            if package_score(package, months, trial) < 80:
+                return None
+            return server, package
+        except Exception:
+            return None
+
+    def _catalog_save(self, server, package, months, trial):
+        try:
+            data = self.state.get_json(self._CATALOG_KEY) or {}
+            if not isinstance(data, dict):
+                data = {}
+            packages = data.get("packages")
+            if not isinstance(packages, dict):
+                packages = {}
+            key = "trial" if trial else f"meses:{months}"
+            packages[key] = {
+                "at": time.time(),
+                "score": package_score(package, months, trial),
+                "package": {
+                    "id": row_id(package),
+                    "name": row_name(package),
+                    "duration": package.get("duration"),
+                    "duration_months": package.get(
+                        "duration_months"),
+                    "months": package.get("months"),
+                    "type": package.get("type"),
+                    "trial_hours": package.get("trial_hours"),
+                    "hours": package.get("hours"),
+                    "title": package.get("title"),
+                    "label": package.get("label"),
+                    "description": package.get("description"),
+                    "kind": package.get("kind"),
+                    "category": package.get("category"),
+                    "duration_days": package.get("duration_days"),
+                    "days": package.get("days"),
+                    "validity": package.get("validity"),
+                },
+            }
+            data.update({
+                "email": (self.sigma.email or "").strip().lower(),
+                "base": self.sigma.base,
+                "server": {
+                    "id": row_id(server),
+                    "name": row_name(server),
+                    "host": server_host({}, server),
+                },
+                "packages": packages,
+            })
+            self.state.set_json(self._CATALOG_KEY, data)
+        except Exception:
+            pass
+
+    def _catalog_invalidate(self, months, trial):
+        try:
+            data = self.state.get_json(self._CATALOG_KEY) or {}
+            key = "trial" if trial else f"meses:{months}"
+            if isinstance(data.get("packages"), dict):
+                data["packages"].pop(key, None)
+            self.state.set_json(self._CATALOG_KEY, data)
+        except Exception:
+            pass
+
     def deliver_customer(self, order: dict, trial: bool = False) -> dict:
         oid = str(order.get("id") or "")
         saved = self.state.get_json(f"cliente-result:{oid}")
@@ -361,47 +456,80 @@ class Engine:
                     "Criação anterior sem prova na lista — NÃO "
                     "recriei pra não duplicar; conferir no painel")
             self.state.set(f"cliente-criando:{oid}", "")
-        server = next((s for s in self.sigma.list_servers()
-                       if "star" in norm(row_name(s))), None)
-        if not server:
-            raise DeliveryError("lista", "Servidor STAR PLAY não encontrado")
         months = LIST_MONTHS.get(str(order.get("plan") or "1"), 1)
-        # v24: reconhecimento por nome/duração/tipo com score —
-        # "2HR - TESTE COMPLETO" (nome real) não tem "pacote" e a
-        # regra antiga recusava os 65 aninhados. require forte
-        # (>=80) faz a leitura tentar as reservas; a escolha final
-        # é o maior score, reserva fraca só sem completo nenhum.
-        rows = self.sigma.list_packages(
-            server,
-            require=lambda r: package_score(r, months, trial) >= 80)
-        package = choose_package(rows, months, trial)
-        if not package:
-            for line in packages_diag_lines(rows, "Pacotes vistos"):
-                self.log(line)
-            raise DeliveryError("lista", "Pacote com duração casada não achei")
-        self.log(f"Pacote escolhido: {package_diag(package)} "
-                 f"(score {package_score(package, months, trial)})")
-        # Trial = 1 conexão (ordem do Willian 2026-12-14);
-        # lista paga = 3 conexões, conferidas depois de criar.
         target_conn = 1 if trial else 3
-        body = {"server_id": str(row_id(server)),
-                "package_id": str(row_id(package)),
-                "connections": target_conn,
-                "name": order.get("name") or order.get("username") or "",
-                "email": order.get("email") or "",
-                "whatsapp": order.get("phone") or ""}
-        if trial:
-            body["trial_hours"] = 2
-        self.state.set(f"cliente-criando:{oid}", str(time.time()))
-        try:
-            created = self.sigma.create_customer(body)
-        except DeliveryError as exc:
-            # Recusa provada do painel = nada foi criado: limpa o
-            # marcador pra próxima tentativa poder criar. Erro de
-            # rede mantém (pode ter criado e a resposta se perdeu).
-            if exc.status in (400, 401, 403, 404, 405, 422):
-                self.state.set(f"cliente-criando:{oid}", "")
-            raise
+        t0 = time.time()
+        created = None
+        server = package = None
+        # v39: catálogo cacheado pula list_servers/list_packages;
+        # recusa provada de validação invalida e relista 1x.
+        # POST ambíguo (rede/timeout) nunca repete: marcador fica.
+        for attempt in range(2):
+            t_catalog = time.time()
+            cached = self._catalog_load(months, trial) \
+                if attempt == 0 else None
+            if cached:
+                server, package = cached
+                self.log(
+                    "Cache Sigma v39: servidor/pacote "
+                    f"{row_name(package)} sem listar "
+                    f"({time.time() - t_catalog:.1f}s)")
+            else:
+                server = next(
+                    (s for s in self.sigma.list_servers()
+                     if "star" in norm(row_name(s))), None)
+                if not server:
+                    raise DeliveryError(
+                        "lista", "Servidor STAR PLAY não encontrado")
+                rows = self.sigma.list_packages(
+                    server,
+                    require=lambda r: package_score(
+                        r, months, trial) >= 80)
+                package = choose_package(rows, months, trial)
+                if not package:
+                    for line in packages_diag_lines(
+                            rows, "Pacotes vistos"):
+                        self.log(line)
+                    raise DeliveryError(
+                        "lista",
+                        "Pacote com duração casada não achei")
+                self._catalog_save(server, package, months, trial)
+                self.log(
+                    "Etapa catálogo Sigma: "
+                    f"{time.time() - t_catalog:.1f}s")
+            self.log(f"Pacote escolhido: {package_diag(package)} "
+                     f"(score {package_score(package, months, trial)})")
+            body = {"server_id": str(row_id(server)),
+                    "package_id": str(row_id(package)),
+                    "connections": target_conn,
+                    "name": order.get("name")
+                    or order.get("username") or "",
+                    "email": order.get("email") or "",
+                    "whatsapp": order.get("phone") or ""}
+            if trial:
+                body["trial_hours"] = 2
+            self.state.set(f"cliente-criando:{oid}",
+                           str(time.time()))
+            t_create = time.time()
+            try:
+                created = self.sigma.create_customer(body)
+                self.log("Etapa criação Sigma: "
+                         f"{time.time() - t_create:.1f}s")
+                break
+            except DeliveryError as exc:
+                if exc.status in (400, 401, 403, 404, 405, 422):
+                    self.state.set(f"cliente-criando:{oid}", "")
+                    if cached and attempt == 0 and exc.status in \
+                            (400, 403, 404, 405, 422):
+                        self._catalog_invalidate(months, trial)
+                        self.log(
+                            "Catálogo cacheado recusado "
+                            f"({exc.status}) — relistando uma vez, "
+                            "nada foi criado")
+                        continue
+                raise
+        self.log(f"Etapa entrega Sigma total: "
+                 f"{time.time() - t0:.1f}s")
         row = created.get("data") or created
         if not isinstance(row, dict) or not row.get("username") \
                 or not row.get("password"):
@@ -421,7 +549,10 @@ class Engine:
         se existir), conexões conferidas (paga=3, trial=1),
         server = host/nome STAR PLAY, full formatado — nunca
         JSON cru (conferência real do pedido 3fd4bdd6)."""
+        t_details = time.time()
         row = self.sigma.customer_details(row)
+        self.log("Etapa detalhes Sigma: "
+                 f"{time.time() - t_details:.1f}s")
         target = 1 if trial else 3
         current = row_connections(row)
         if not trial and current != target:

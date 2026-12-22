@@ -13,6 +13,7 @@ como reserva quando a ponte WebView não existe.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import unquote, urljoin, urlparse
@@ -89,6 +90,16 @@ class SigmaClient:
     base: str = ""
     on_diag: Callable[[str], None] | None = None
     on_base: Callable[[str], None] | None = None
+    # v39: cache persistente (SQLite via callbacks do Engine):
+    # auth/base/rotas provadas sobrevivem a remontar o cliente;
+    # sem ele cada entrega reprova sessão, baixa bundle e sonda
+    # aliases 403/404 (~47s no aparelho, meta 10-15s).
+    cache_get: Callable[[str], Any] | None = None
+    cache_set: Callable[[str, Any], None] | None = None
+    _cache_loaded: bool = False
+    _cached_auth: bool = False
+    _route_cache: dict = field(default_factory=dict)
+    _details_route: str = ""
     _routes: list = field(default_factory=list)
     _diag_done: bool = False
     _discovered: bool = False
@@ -133,6 +144,99 @@ class SigmaClient:
     def _save(self) -> None:
         if self.on_session:
             self.on_session(self.export_cookies(), self.token)
+
+    _CACHE_KEY = "sigma_latency_cache_v39"
+    _CACHE_TTL = 24 * 3600
+
+    def _cache_read(self) -> dict:
+        try:
+            data = self.cache_get(self._CACHE_KEY) \
+                if self.cache_get else None
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _cache_write(self, data: dict) -> None:
+        try:
+            if self.cache_set:
+                self.cache_set(self._CACHE_KEY, data)
+        except Exception:
+            pass
+
+    def _cache_save(self) -> None:
+        if not self._auth_proved or not self.auth_mode:
+            return
+        data = self._cache_read()
+        data.update({
+            "email": (self.email or "").strip().lower(),
+            "base": self.base,
+            "auth_mode": self.auth_mode,
+            "proved_at": time.time(),
+            "routes": list(self._routes)[:160],
+            "route_cache": dict(self._route_cache),
+            "details_route": self._details_route,
+        })
+        self._cache_write(data)
+
+    def _cache_load(self) -> None:
+        if self._cache_loaded:
+            return
+        self._cache_loaded = True
+        data = self._cache_read()
+        if not data:
+            return
+        try:
+            fresh = time.time() - float(data.get("proved_at") or 0) \
+                <= self._CACHE_TTL
+        except (TypeError, ValueError):
+            fresh = False
+        if not fresh or data.get("email") != \
+                (self.email or "").strip().lower():
+            return
+        if self.base and data.get("base") not in (None, self.base):
+            return
+        routes = [r for r in data.get("routes") or []
+                  if isinstance(r, str)]
+        if routes:
+            self._routes = routes
+            self._discovered = True
+        rc = data.get("route_cache")
+        if isinstance(rc, dict):
+            self._route_cache = {
+                str(k): str(v) for k, v in rc.items()
+                if isinstance(v, str) and v.startswith("/")}
+        if isinstance(data.get("details_route"), str):
+            self._details_route = data["details_route"]
+        mode = data.get("auth_mode")
+        if mode and (self.token or self.tokens
+                     or self.export_cookies()):
+            self.base = self.base or str(data.get("base") or "")
+            self.auth_mode = str(mode)
+            self._auth_proved = True
+            self._cached_auth = True
+            self.logged_in = True
+            self._diag(
+                f"Cache Sigma v39: auth {mode} base "
+                f"{self.base or '/'} rotas={len(routes)} "
+                "— sem reprovar sessão nem baixar bundle")
+
+    def _cache_invalidate_auth(self) -> None:
+        self._auth_proved = False
+        self._cached_auth = False
+        self.auth_mode = ""
+        data = self._cache_read()
+        for key in ("auth_mode", "proved_at"):
+            data.pop(key, None)
+        self._cache_write(data)
+
+    def _cache_invalidate_route(self, resource: str) -> None:
+        if self._route_cache.pop(resource, None) is not None:
+            data = self._cache_read()
+            rc = data.get("route_cache")
+            if isinstance(rc, dict):
+                rc.pop(resource, None)
+                data["route_cache"] = rc
+                self._cache_write(data)
 
     @property
     def transport_name(self) -> str:
@@ -344,6 +448,8 @@ class SigmaClient:
             clearance = self.session.cookies.get("cf_clearance")
             self.token, self.tokens = "", []
             self.auth_mode, self._auth_proved = "", False
+            self._cached_auth = False
+            self._cache_invalidate_auth()
             self.logged_in = False
             try:
                 self.session.cookies.clear()
@@ -351,7 +457,8 @@ class SigmaClient:
                 pass
             if clearance:
                 self.import_cookies({"cf_clearance": clearance})
-        elif self.token or self.tokens or self.export_cookies():
+        elif self._cache_load() or self.token or self.tokens \
+                or self.export_cookies():
             # Sessão capturada da SPA: a leitura de prova decide a
             # variante (bearer/cookie/xsrf). POST de senha aqui só
             # traria verificação humana à toa.
@@ -537,6 +644,7 @@ class SigmaClient:
     def discover_routes(self) -> list[str]:
         # Mapa vazio também é resultado: sem cache, cada leitura
         # rebaixava o bundle inteiro (martelar o painel à toa).
+        self._cache_load()
         if self._discovered:
             return self._routes
         self._discovered = True
@@ -576,6 +684,7 @@ class SigmaClient:
         except requests.RequestException:
             pass
         self._routes = routes
+        self._cache_save()
         if not self._diag_done:
             self._diag_done = True
             if routes:
@@ -686,6 +795,7 @@ class SigmaClient:
                 "NÃO entreguei")
 
     def call(self, method: str, path: str, body: dict | None = None):
+        self._cache_load()
         if not self.logged_in:
             self.login()
         resource = "/" + path.strip("/").split("/")[0]
@@ -693,12 +803,26 @@ class SigmaClient:
         # leitura em /resellers (provada no aparelho v12), variante
         # por variante. Nunca pelo recurso do pedido: /servers dá
         # 403 com a sessão boa e travava o trial inteiro (v17).
+        # v39: auth cacheada pula a prova; recusa provada
+        # (401/403 = nada criado) invalida, reprova/reloga 1x e
+        # repete a chamada 1x. Rede ambígua nunca repete POST.
         if resource == self._PROBE_PATH and method == "GET" \
                 and not self._auth_proved:
             return self._probe_auth(path)
         if not self._auth_proved:
             self.call("GET", self._PROBE_PATH)
-        return self._call_auth(method, path, body)
+        try:
+            return self._call_auth(method, path, body)
+        except DeliveryError as exc:
+            if not self._cached_auth or exc.status not in (401, 403):
+                raise
+            self._diag("Cache de auth recusado "
+                       f"({exc.status}) — invalidando e "
+                       "reprovando sessão uma vez")
+            self._cache_invalidate_auth()
+            self.logged_in = True
+            self._probe_auth(self._PROBE_PATH)
+            return self._call_auth(method, path, body)
 
     def _probe_auth(self, path: str):
         try:
@@ -763,6 +887,8 @@ class SigmaClient:
                 if tok:
                     self.token = tok
                 self._auth_proved = True
+                self._cached_auth = False
+                self._cache_save()
                 cookie_names = ",".join(
                     sorted(self.export_cookies())) or "-"
                 self._diag(
@@ -913,6 +1039,21 @@ class SigmaClient:
         servidor e pacote): segue pro próximo nome. Se nenhum
         abrir, erro com todas as tentativas — nada duplicado.
         """
+        self._cache_load()
+        cached_path = self._route_cache.get(resource)
+        if cached_path:
+            try:
+                rows = self._list(cached_path, resource)
+                if rows or allow_empty:
+                    self._diag(
+                        f"Cache Sigma v39: rota {resource} "
+                        f"{self.base}{cached_path} ({len(rows)})")
+                    return rows
+            except DeliveryError as exc:
+                if exc.step in ("sessao-expirada", "api-rate",
+                                "cloudflare"):
+                    raise
+            self._cache_invalidate_route(resource)
         synonyms = set(self._ALIASES.get(resource, (resource,)))
         candidates: list[str] = []
         for route in self.discover_routes():
@@ -950,6 +1091,8 @@ class SigmaClient:
                 self._diag(f"Rota reserva de {resource} entregou a "
                            f"leitura: {self.base}{path} "
                            "(principal recusou)")
+            self._route_cache[resource] = path
+            self._cache_save()
             return rows
         raise last or DeliveryError(
             "api-auth", f"Nenhuma rota de {resource} abriu")
@@ -2694,7 +2837,12 @@ class SigmaClient:
         """Rotas de detalhes: primeiro as do mapa do bundle
         (a chamada real que a tela Detalhes do Cliente faz),
         depois os nomes prováveis. Só leitura, teto de 10."""
+        self._cache_load()
         out: list[str] = []
+        if self._details_route:
+            out.append(self._details_route.replace(
+                "{id}", str(cid)))
+            return out
         for route in self.discover_routes():
             if "{id}" not in route:
                 continue
@@ -2741,7 +2889,15 @@ class SigmaClient:
         if verbatim_block(row) or partner_apps_from(row):
             return row
         best = row
-        for path in self._details_candidates(cid):
+        candidates = self._details_candidates(cid)
+        tried: set = set()
+        index = 0
+        while index < len(candidates):
+            path = candidates[index]
+            index += 1
+            if path in tried:
+                continue
+            tried.add(path)
             try:
                 data = self.call("GET", path)
             except DeliveryError as exc:
@@ -2750,6 +2906,14 @@ class SigmaClient:
                     raise
                 self._diag(f"Detalhes {self.base}{path}: "
                            f"{exc.step} — próxima rota")
+                if self._details_route and len(candidates) == 1:
+                    self._details_route = ""
+                    data_cache = self._cache_read()
+                    data_cache.pop("details_route", None)
+                    self._cache_write(data_cache)
+                    candidates.extend(
+                        p for p in self._details_candidates(cid)
+                        if p not in tried)
                 continue
             node = data.get("data") if isinstance(data, dict) \
                 else None
@@ -2771,6 +2935,10 @@ class SigmaClient:
             if len(merged) >= len(best):
                 best = merged
             if block or apps:
+                template = path.replace(str(cid), "{id}", 1)
+                if template != self._details_route:
+                    self._details_route = template
+                    self._cache_save()
                 return merged
         return best
 
@@ -2838,11 +3006,18 @@ class SigmaClient:
         # Escrita só na base provada (call prova antes). Se o nome
         # principal não existir (403/404/405 = nada foi criado),
         # tenta a rota de clientes do mapa do bundle (sinônimos).
+        self._cache_load()
+        cached = self._route_cache.get("customers")
+        first = cached if cached and "?" not in cached \
+            else "/customers"
         try:
-            return self._create_customer_at("/customers", body)
+            return self._create_customer_at(first, body)
         except DeliveryError as exc:
             if exc.status not in (403, 404, 405):
                 raise
+            if first != "/customers":
+                self._cache_invalidate_route("customers")
+                return self._create_customer_at("/customers", body)
             synonyms = set(self._ALIASES["customers"])
             for route in self.discover_routes():
                 clean = route.replace("{id}", "").rstrip("/")

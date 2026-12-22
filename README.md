@@ -111,3 +111,15 @@ o forte e rota /Trial do mapa como última leitura reserva.
 Réplica com os 65 aninhados em formatos variados entrega o
 trial inteiro. Suíte 117/117. Falta provar no aparelho:
 instalar v24 por cima, ligar e o trial 227cc5fe entregar.
+
+
+## v39 — cache persistente Sigma/catálogo (latência)
+Entrega real levava ~47s: cada processo reprova autenticação,
+baixa bundle, sonda rotas 403/404 e lista servidor/pacotes.
+v39 persiste no SQLite auth/base/rotas provadas, rota de
+detalhes e servidor STAR PLAY/pacote por trial/meses (TTL
+24h), com logs por etapa. Recusa provada invalida cache e
+reprova/relista uma vez; POST ambíguo nunca repete e mantém
+marcador anti-duplicação. Suíte com regressões v39.
+Falta provar no aparelho: instalar por cima, um teste grátis
+com número fictício e medir 10-15s com cache aquecido.
