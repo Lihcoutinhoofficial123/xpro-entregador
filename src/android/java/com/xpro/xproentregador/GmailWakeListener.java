@@ -5,6 +5,7 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 
@@ -51,16 +52,56 @@ public class GmailWakeListener extends NotificationListenerService {
         if (!GMAIL_PACKAGE.equals(sbn.getPackageName())) {
             return;
         }
+        if (!remoteFlagEnabled()) {
+            return;
+        }
         long now = SystemClock.elapsedRealtime();
         synchronized (this) {
             if (lastWakeElapsed != 0L
-                    && now - lastWakeElapsed < DEBOUNCE_MS) {
+                    && now - lastWakeElapsed < debounceMs()) {
                 return;
             }
             lastWakeElapsed = now;
         }
         writeSignal("queue_wake_at",
                 String.valueOf(System.currentTimeMillis()));
+    }
+
+    private String readRemoteValue(String name) {
+        try {
+            File file = new File(getFilesDir(), name);
+            if (!file.isFile() || file.length() > 64) {
+                return "";
+            }
+            try (FileInputStream in = new FileInputStream(file)) {
+                byte[] data = new byte[(int) file.length()];
+                int read = in.read(data);
+                return read > 0
+                        ? new String(data, 0, read,
+                                StandardCharsets.UTF_8).trim()
+                        : "";
+            }
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private boolean remoteFlagEnabled() {
+        // v43: flag remota validada pelo Python; ausência = ligado.
+        return !"0".equals(readRemoteValue("gmail_trigger_enabled"));
+    }
+
+    private long debounceMs() {
+        // v43: debounce remoto validado pelo Python (0..120s);
+        // arquivo ausente/inválido volta aos 15s embutidos.
+        try {
+            long value = Long.parseLong(
+                    readRemoteValue("gmail_debounce_ms"));
+            return value >= 0L && value <= 120_000L
+                    ? value : DEBOUNCE_MS;
+        } catch (Exception ignored) {
+            return DEBOUNCE_MS;
+        }
     }
 
     private void writeSignal(String name, String value) {

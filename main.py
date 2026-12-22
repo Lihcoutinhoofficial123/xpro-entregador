@@ -35,6 +35,7 @@ from entregador.gmail_trigger import (STATE_FILE, WAKE_FILE,
                                       gmail_proven, listener_enabled,
                                       read_signal)
 from entregador.lojinha import Lojinha
+from entregador.remote_config import cached_config
 from entregador.rules import PANEL
 from entregador.session import (PanelSession, parse_cookie_header,
                                 token_candidates, token_from_storage)
@@ -231,7 +232,7 @@ class EntregadorApp(App):
             return autoclass(
                 "org.kivy.android.PythonActivity").mActivity
         return WebViewTransport(
-            PANEL, context,
+            cached_config(self.state)["endpoints"]["sigma_panel_url"], context,
             on_diag=lambda m: self.state.log(m))
 
     def _engine(self, creds) -> Engine:
@@ -657,7 +658,8 @@ class EntregadorApp(App):
             # serviço: 5s sem prova, 30s com Gmail provado, sono
             # interrompível pela notificação do Gmail; erro/
             # offline cai no backoff, sem martelar.
-            delay = poll_delay(errors, self._gmail_is_proven())
+            delay = poll_delay(errors, self._gmail_is_proven(),
+                               cached_config(self.state))
             wake_seen = read_signal(self.user_data_dir, WAKE_FILE)
             end = time.time() + delay
             while time.time() < end and self.running \
@@ -815,7 +817,7 @@ class EntregadorApp(App):
             params.gravity = 48  # TOP
             activity.addContentView(wrapper, params)
             webview.requestFocus()
-            webview.loadUrl(PANEL + "/")
+            webview.loadUrl(cached_config(self.state)["endpoints"]["sigma_panel_url"] + "/")
         except Exception as exc:
             Clock.schedule_once(
                 lambda _dt, e=str(exc): self._open_failed(e))
@@ -879,9 +881,9 @@ class EntregadorApp(App):
             for path in ("/", "/api/", "/api/resellers",
                          "/#/dashboard"):
                 cookies.update(parse_cookie_header(
-                    manager.getCookie(PANEL + path) or ""))
+                    manager.getCookie(cached_config(self.state)["endpoints"]["sigma_panel_url"] + path) or ""))
             cookies.update(parse_cookie_header(
-                manager.getCookie(PANEL) or ""))
+                manager.getCookie(cached_config(self.state)["endpoints"]["sigma_panel_url"]) or ""))
             if self._webview is not None:
                 url = str(self._webview.getUrl() or "")
         except Exception:

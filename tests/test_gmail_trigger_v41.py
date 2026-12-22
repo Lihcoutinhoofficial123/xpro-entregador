@@ -100,12 +100,12 @@ class TestGmailTrigger(unittest.TestCase):
         service = (ROOT / "service.py").read_text(encoding="utf-8")
         main = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("WAKE_FILE", service)
-        self.assertIn("poll_delay(0, proven)", service)
+        self.assertIn("0, proven, cached_config(state)", service)
         self.assertIn("gmail_trigger_proven", service)
         self.assertIn("Acordar pelo Gmail", main)
         self.assertIn(
             "ACTION_NOTIFICATION_LISTENER_SETTINGS", main)
-        self.assertIn("poll_delay(errors, self._gmail_is_proven())",
+        self.assertIn("poll_delay(errors, self._gmail_is_proven(),",
                       main)
 
 

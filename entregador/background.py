@@ -12,16 +12,21 @@ BACKOFF_STEPS = (15, 30, 60, 120, 300)  # erro/offline: teto 5 min
 HEARTBEAT_STALE = 120        # sem batimento há 2 min = serviço caído
 
 
-def backoff_delay(consecutive_errors: int) -> int:
+def backoff_delay(consecutive_errors: int,
+                  config: dict | None = None) -> int:
     """Espera após erro de rede/DNS: cresce e trava no teto."""
+    timings = (config or {}).get("timings") or {}
+    steps = tuple(timings.get("backoff_seconds") or BACKOFF_STEPS)
     if consecutive_errors <= 0:
-        return CHECK_INTERVAL
-    idx = min(consecutive_errors - 1, len(BACKOFF_STEPS) - 1)
-    return BACKOFF_STEPS[idx]
+        return int(timings.get("poll_fast_seconds")
+                   or CHECK_INTERVAL)
+    idx = min(consecutive_errors - 1, len(steps) - 1)
+    return int(steps[idx])
 
 
 def poll_delay(consecutive_errors: int = 0,
-               gmail_proven: bool = False) -> int:
+               gmail_proven: bool = False,
+               config: dict | None = None) -> int:
     """Intervalo único da fila (serviço e fallback da tela).
 
     Normal: 5s para o pedido não esperar até 30s só para ser
@@ -34,8 +39,14 @@ def poll_delay(consecutive_errors: int = 0,
     esperam antes de consultar a fila.
     """
     if consecutive_errors > 0:
-        return backoff_delay(consecutive_errors)
-    return GMAIL_FALLBACK if gmail_proven else CHECK_INTERVAL
+        return backoff_delay(consecutive_errors, config)
+    timings = (config or {}).get("timings") or {}
+    flags = (config or {}).get("flags") or {}
+    if gmail_proven and flags.get("gmail_trigger", True):
+        return int(timings.get("gmail_fallback_seconds")
+                   or GMAIL_FALLBACK)
+    return int(timings.get("poll_fast_seconds")
+               or CHECK_INTERVAL)
 
 
 def service_alive(heartbeat_at: float, now: float) -> bool:
@@ -118,13 +129,21 @@ ATTEMPT_WAITS = (60, 300)        # após 1ª e 2ª falha
 LONG_PAUSE = 1800                # após a 3ª: 30 min sem tentar
 
 
-def attempt_wait(failures: int) -> int:
+def attempt_wait(failures: int,
+                 config: dict | None = None) -> int:
     """Espera antes da próxima tentativa do MESMO pedido."""
+    timings = (config or {}).get("timings") or {}
+    waits = tuple(timings.get("attempt_waits_seconds")
+                  or ATTEMPT_WAITS)
+    long_pause = int(timings.get("long_pause_seconds")
+                     or LONG_PAUSE)
     if failures <= 0:
         return 0
-    if failures >= MAX_ATTEMPTS:
-        return LONG_PAUSE
-    return ATTEMPT_WAITS[failures - 1]
+    max_attempts = int((config or {}).get("limits", {}).get(
+        "max_attempts") or MAX_ATTEMPTS)
+    if failures >= max_attempts:
+        return long_pause
+    return int(waits[min(failures - 1, len(waits) - 1)])
 
 
 def service_proof(heartbeat_before: float, heartbeat_after: float,

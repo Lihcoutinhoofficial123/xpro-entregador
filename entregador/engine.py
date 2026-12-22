@@ -23,6 +23,7 @@ from . import __version__
 from .app_rules import format_log_tail
 from .lojinha import Lojinha
 from .mensalista import LEGACY_UNIT_VALUES
+from .remote_config import cached_config, refresh_config
 from .rules import (LIST_MONTHS, MENSALISTA_ADESAO, PANEL, POS_VALUE,
                     PRE_CREDITS, POS_INITIAL_CREDITS, choose_package,
                     derive_user, format_customer_block, next_due_day3,
@@ -51,6 +52,12 @@ class Engine:
                 sigma.cache_get = lambda k: state.get_json(k)
             if getattr(sigma, "cache_set", None) is None:
                 sigma.cache_set = lambda k, v: state.set_json(k, v)
+        except Exception:
+            pass
+        self.remote_config = cached_config(state)
+        try:
+            sigma.remote_config = self.remote_config
+            lojinha.apply_config(self.remote_config)
         except Exception:
             pass
         self.on_log = on_log or (lambda _m: None)
@@ -670,17 +677,20 @@ class Engine:
         3 tentativas, depois pausa longa (ordem do Willian)."""
         data = self._attempt_state(oid)
         failures = int(data.get("n") or 0) + 1
-        wait = attempt_wait(failures)
+        max_attempts = self.remote_config["limits"]["max_attempts"]
+        wait = attempt_wait(failures, self.remote_config)
         self.state.set_json(f"tentativas:{oid}", {
-            "n": 0 if failures >= MAX_ATTEMPTS else failures,
+            "n": 0 if failures >= max_attempts else failures,
             "next": time.time() + wait, "last": reason})
-        if failures >= MAX_ATTEMPTS:
-            msg = (f"⚠️ {name}: {MAX_ATTEMPTS} tentativas falharam "
-                   f"({reason}). Pausa de {LONG_PAUSE // 60} min sem "
+        if failures >= max_attempts:
+            long_pause = self.remote_config["timings"][
+                "long_pause_seconds"]
+            msg = (f"⚠️ {name}: {max_attempts} tentativas falharam "
+                   f"({reason}). Pausa de {long_pause // 60} min sem "
                    "tentar, pra não bloquear o painel.")
         else:
             msg = (f"⚠️ {name}: tentativa {failures}/"
-                   f"{MAX_ATTEMPTS} falhou ({reason}). "
+                   f"{max_attempts} falhou ({reason}). "
                    f"Próxima em {wait // 60} min.")
         self.log(msg)
         self.state.set_json("notif_estado", {
@@ -718,13 +728,23 @@ class Engine:
                         f"Versão nova ({__version__}) — pausa de "
                         f"{zeradas} pedido(s) zerada, tentando "
                         "de novo já")
+            # v43: config remota validada/cache/fallback. Falha
+            # de rede nunca trava a fila nem apaga a última boa.
+            self.remote_config = refresh_config(
+                self.state, self.lojinha)
+            try:
+                self.sigma.remote_config = self.remote_config
+                self.lojinha.apply_config(self.remote_config)
+            except Exception:
+                pass
             return self._run_once_locked()
         finally:
             self.state.set_json("delivery_lock", {})
 
     def _run_once_locked(self) -> int:
         done = 0
-        orders = self.lojinha.pending()
+        orders = self.lojinha.pending()[
+            :self.remote_config["limits"]["queue_batch_limit"]]
         if orders:
             self.log(f"Fila consultada: {len(orders)} pedido(s) "
                      "aguardando")
@@ -749,6 +769,16 @@ class Engine:
                              f"após erro — próxima tentativa em "
                              f"~{mins} min")
                 continue
+            flags = self.remote_config["flags"]
+            enabled = {
+                "trial": flags["trial_enabled"],
+                "app": flags["app_enabled"] and flags["mensal_enabled"],
+                "revenda": flags["revenda_enabled"],
+            }.get(product, True)
+            if not enabled:
+                self.log(self.remote_config["texts"][
+                    "disabled_product"].format(product=product))
+                continue
             self.log(f"Pedido {product} de {name} — entregando")
             try:
                 if product == "revenda":
@@ -767,34 +797,38 @@ class Engine:
                     break
                 # emailBuyer: sem a flag o Worker não manda o
                 # e-mail de entrega ao comprador (erro real v12).
-                body["emailBuyer"] = True
+                body["emailBuyer"] = self.remote_config["flags"]["email_buyer"]
                 self.lojinha.fulfill(oid, body)
                 done += 1
                 self.state.set_json(f"tentativas:{oid}", {})
                 self.state.set_json("notif_estado", {
                     "erro": False,
-                    "texto": "Vigiando a fila — entrega automática",
+                    "texto": self.remote_config["texts"]["watching"],
                     "at": int(time.time())})
-                self.log(f"✅ Entregue {product} de {name}")
+                self.log("✅ " + self.remote_config["texts"][
+                    "delivered"].format(product=product, name=name))
                 # v28: log automático pós-entrega — o da v27
                 # nunca chegou ao coletor porque o envio era só
                 # manual pelo botão. Falha aqui nunca desfaz a
                 # entrega já conferida.
                 try:
-                    self.lojinha.send_log(
-                        __version__, f"Entregue {product}",
-                        format_log_tail(self.state.logs(500)))
+                    if self.remote_config["flags"]["auto_log"]:
+                        self.lojinha.send_log(
+                            __version__, f"Entregue {product}",
+                            format_log_tail(self.state.logs(
+                                self.remote_config["limits"][
+                                    "log_tail_lines"])))
                     self.log("Log da entrega enviado pro coletor ✅")
                 except Exception as exc:
                     self.log(f"Log automático não enviado: {exc}")
             except HumanVerificationRequired as exc:
                 self.log(f"Sigma falhou ({exc.step}): {exc}")
                 self.state.set_json(f"tentativas:{oid}", {
-                    "n": 0, "next": time.time() + LONG_PAUSE,
+                    "n": 0, "next": time.time() + self.remote_config["timings"]["human_pause_seconds"],
                     "last": "verificação humana"})
                 self.state.set_json("notif_estado", {
                     "erro": True,
-                    "texto": "Painel pede login — abra o Entregador",
+                    "texto": self.remote_config["texts"]["panel_login"],
                     "at": int(time.time())})
                 if self.on_human:
                     self.on_human()
@@ -812,12 +846,12 @@ class Engine:
                         "10 min, tentando de novo depois "
                         "sem duplicar nada")
                     self.state.set_json(f"tentativas:{oid}", {
-                        "n": 0, "next": time.time() + 600,
+                        "n": 0, "next": time.time() + self.remote_config["timings"]["panel_updating_pause_seconds"],
                         "last": "painel-atualizando"})
                     self.state.set_json("notif_estado", {
                         "erro": True,
-                        "texto": "Painel sendo atualizado — "
-                                 "nova tentativa em 10 min",
+                        "texto": self.remote_config["texts"][
+                            "panel_updating"],
                         "at": int(time.time())})
                     if self.on_error:
                         self.on_error(
@@ -832,11 +866,11 @@ class Engine:
                     # à verificação humana.
                     self.log(f"Sigma falhou ({exc.step}): {exc}")
                     self.state.set_json(f"tentativas:{oid}", {
-                        "n": 0, "next": time.time() + LONG_PAUSE,
+                        "n": 0, "next": time.time() + self.remote_config["timings"]["human_pause_seconds"],
                         "last": exc.step})
                     self.state.set_json("notif_estado", {
                         "erro": True,
-                        "texto": "Painel pede login — abra o Entregador",
+                        "texto": self.remote_config["texts"]["panel_login"],
                         "at": int(time.time())})
                     if self.on_human:
                         self.on_human()
@@ -851,11 +885,11 @@ class Engine:
                 # verificação humana.
                 self.log(f"Sigma falhou ({exc.step}): {exc}")
                 self.state.set_json(f"tentativas:{oid}", {
-                    "n": 0, "next": time.time() + LONG_PAUSE,
+                    "n": 0, "next": time.time() + self.remote_config["timings"]["human_pause_seconds"],
                     "last": "cloudflare"})
                 self.state.set_json("notif_estado", {
                     "erro": True,
-                    "texto": "Painel pede login — abra o Entregador",
+                    "texto": self.remote_config["texts"]["panel_login"],
                     "at": int(time.time())})
                 if self.on_human:
                     self.on_human()

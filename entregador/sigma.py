@@ -22,6 +22,7 @@ import requests
 
 from .errors import (DeliveryError, HumanVerificationRequired,
                      is_panel_updating)
+from .remote_config import validate_config
 from .rules import (PANEL, norm, packages_diag_lines,
                     partner_apps_from, row_credits, row_id,
                     verbatim_block)
@@ -96,6 +97,9 @@ class SigmaClient:
     # aliases 403/404 (~47s no aparelho, meta 10-15s).
     cache_get: Callable[[str], Any] | None = None
     cache_set: Callable[[str, Any], None] | None = None
+    # v43: config remota validada (role/rotas/flags). Engine
+    # injeta cache/padrão; Sigma nunca confia em valor cru.
+    remote_config: dict = field(default_factory=dict)
     _cache_loaded: bool = False
     _cached_auth: bool = False
     _route_cache: dict = field(default_factory=dict)
@@ -123,6 +127,22 @@ class SigmaClient:
     _credit_rejected_logged: tuple = ()
     _relogged: bool = False
 
+    def _cfg(self) -> dict:
+        return validate_config(self.remote_config)
+
+    def _panel(self) -> str:
+        # Réplica/teste pode trocar PANEL do módulo; produção usa
+        # a URL remota validada (allowlist) ou o padrão embutido.
+        if PANEL != "https://starcontrole.top":
+            return PANEL
+        return self._cfg()["endpoints"]["sigma_panel_url"] or PANEL
+
+    def _sigma_route(self, name: str, default: str) -> str:
+        return self._cfg()["routes"]["sigma"].get(name) or default
+
+    def _probe_path(self) -> str:
+        return self._sigma_route("probe", self._PROBE_PATH)
+
     # --- cookies ---
     def export_cookies(self) -> dict:
         try:
@@ -133,7 +153,7 @@ class SigmaClient:
     def import_cookies(self, cookies: dict) -> None:
         # Domínio do PANEL, não fixo: cookie importado pra domínio
         # errado simplesmente não viaja na chamada (réplica v21).
-        domain = urlparse(PANEL).hostname or "starcontrole.top"
+        domain = urlparse(self._panel()).hostname or "starcontrole.top"
         for name, value in (cookies or {}).items():
             try:
                 self.session.cookies.set(
@@ -181,6 +201,10 @@ class SigmaClient:
                 str(k): [v[0], v[1]]
                 for k, v in self._credit_route_ok.items()
                 if isinstance(v, (tuple, list)) and len(v) == 2},
+            # v43: role provado/aprendido sobrevive a remontar.
+            "role_attempts": {
+                str(k): [dict(a) for a in v]
+                for k, v in self._role_cache.items()},
         })
         self._cache_write(data)
 
@@ -223,6 +247,15 @@ class SigmaClient:
                         and str(route[1]).startswith("/"):
                     self._credit_route_ok[action] = (
                         str(route[0]).upper(), str(route[1]))
+        role_attempts = data.get("role_attempts")
+        if isinstance(role_attempts, dict):
+            for label, attempts in role_attempts.items():
+                if isinstance(attempts, list):
+                    clean = [dict(a) for a in attempts
+                             if isinstance(a, dict)
+                             and a.get("role") is not None]
+                    if clean:
+                        self._role_cache[str(label)] = clean
         mode = data.get("auth_mode")
         if mode and (self.token or self.tokens
                      or self.export_cookies()):
@@ -358,7 +391,7 @@ class SigmaClient:
                              self.token)
         h = {"Accept": "application/json",
              "Content-Type": "application/json",
-             "Origin": PANEL, "Referer": f"{PANEL}/",
+             "Origin": self._panel(), "Referer": f"{self._panel()}/",
              "X-Requested-With": "XMLHttpRequest",
              # UA real da WebView onde o login aconteceu; o
              # inventado só como reserva (sessão/WAF podem ligar
@@ -400,7 +433,7 @@ class SigmaClient:
         """Quem está logado — e-mail só de rota confiável."""
         for route in _IDENTITY_ROUTES:
             try:
-                resp = self._http("GET", f"{PANEL}{route}",
+                resp = self._http("GET", f"{self._panel()}{route}",
                                         timeout=8)
             except requests.RequestException:
                 continue
@@ -420,7 +453,7 @@ class SigmaClient:
             return Identity(ok=True, email=email, trusted=True)
         for route in _SESSION_ROUTES:
             try:
-                resp = self._http("GET", f"{PANEL}{route}",
+                resp = self._http("GET", f"{self._panel()}{route}",
                                         timeout=8)
             except requests.RequestException:
                 continue
@@ -433,7 +466,7 @@ class SigmaClient:
         for path in ("/sanctum/csrf-cookie", "/api/sanctum/csrf-cookie"):
             try:
                 resp = self._http(
-                    "GET", f"{PANEL}{path}",
+                    "GET", f"{self._panel()}{path}",
                     headers=self._headers(auth or ("cookie", "")),
                     timeout=30)
             except requests.RequestException:
@@ -446,12 +479,12 @@ class SigmaClient:
     def _login_paths(self) -> list[str]:
         paths: list[str] = []
         try:
-            page = self._http("GET", f"{PANEL}/", timeout=30)
+            page = self._http("GET", f"{self._panel()}/", timeout=30)
             for src in re.findall(r"src=[^ >]+", page.text)[:10]:
                 src = src[4:].strip("\"'")
                 if ".js" not in src:
                     continue
-                js = self._http("GET", urljoin(f"{PANEL}/", src),
+                js = self._http("GET", urljoin(f"{self._panel()}/", src),
                                       timeout=30)
                 for found in re.findall(
                         r"/[A-Za-z0-9_./-]*(?:auth/)?login[A-Za-z0-9_./-]*",
@@ -509,7 +542,7 @@ class SigmaClient:
         attempts = []
         for path in self._login_paths():
             self._prime_csrf()
-            resp = self._http("POST", f"{PANEL}{path}", payload,
+            resp = self._http("POST", f"{self._panel()}{path}", payload,
                                      timeout=30)
             message = self._message(resp)
             attempts.append(f"{path}={resp.status_code}")
@@ -679,7 +712,7 @@ class SigmaClient:
         self._discovered = True
         routes: list[str] = []
         try:
-            page = self._http("GET", f"{PANEL}/", timeout=30)
+            page = self._http("GET", f"{self._panel()}/", timeout=30)
             queue: list[str] = []
             for attr in re.findall(r"(?:src|href)=[^ >]+",
                                    page.text or ""):
@@ -693,7 +726,7 @@ class SigmaClient:
             while queue and len(seen) < 48:
                 queue.sort(key=self._chunk_priority)
                 src = queue.pop(0)
-                url = urljoin(f"{PANEL}/", src)
+                url = urljoin(f"{self._panel()}/", src)
                 if url in seen:
                     continue
                 seen.add(url)
@@ -742,6 +775,9 @@ class SigmaClient:
                     base = route.split(resource)[0]
                     if base not in bases:
                         bases.append(base)
+        for base in self._cfg()["endpoints"]["sigma_base_paths"]:
+            if base not in bases:
+                bases.append(base)
         for base in self._CANDIDATE_BASES:
             if base not in bases:
                 bases.append(base)
@@ -835,11 +871,11 @@ class SigmaClient:
         # v39: auth cacheada pula a prova; recusa provada
         # (401/403 = nada criado) invalida, reprova/reloga 1x e
         # repete a chamada 1x. Rede ambígua nunca repete POST.
-        if resource == self._PROBE_PATH and method == "GET" \
+        if path == self._probe_path() and method == "GET" \
                 and not self._auth_proved:
             return self._probe_auth(path)
         if not self._auth_proved:
-            self.call("GET", self._PROBE_PATH)
+            self.call("GET", self._probe_path())
         try:
             return self._call_auth(method, path, body)
         except DeliveryError as exc:
@@ -850,7 +886,7 @@ class SigmaClient:
                        "reprovando sessão uma vez")
             self._cache_invalidate_auth()
             self.logged_in = True
-            self._probe_auth(self._PROBE_PATH)
+            self._probe_auth(self._probe_path())
             return self._call_auth(method, path, body)
 
     def _probe_auth(self, path: str):
@@ -884,7 +920,7 @@ class SigmaClient:
         falharem — sem baixar o bundle à toa nem martelar.
         Desafio Cloudflare (step cloudflare) para tudo na hora.
         """
-        assert path == self._PROBE_PATH  # prova é só leitura
+        assert path == self._probe_path()  # prova é só leitura
         last = None
         tried = []
         phases = [self._bases(path, discover=False)]
@@ -957,7 +993,7 @@ class SigmaClient:
             bases = [self.base] if self.base and self._auth_proved \
                 else self._bases(path)
         for base in bases:
-            url = f"{PANEL}{base}{path}"
+            url = f"{self._panel()}{base}{path}"
             try:
                 resp = self._request(method, url, body, auth=auth)
             except requests.RequestException as exc:
@@ -981,14 +1017,14 @@ class SigmaClient:
                 # base provada (ex.: /servers 403) NÃO é sessão
                 # expirada: segue tentando as outras bases/nomes.
                 if method == "GET" and resp.status_code in (403, 404) \
-                        and resource != self._PROBE_PATH:
+                        and path != self._probe_path():
                     continue
                 # Base provada errou de verdade: não mascarar trocando
                 # de base no meio de uma escrita. Na PROVA de auth
                 # (GET /resellers) segue pras outras bases/variantes:
                 # base salva pode ter envelhecido junto com a sessão.
                 probing = auth is not None and method == "GET" \
-                    and resource == self._PROBE_PATH
+                    and path == self._probe_path()
                 if base == self.base and self.base and not probing:
                     if resp.status_code in (401, 403):
                         self.logged_in = False
@@ -1085,6 +1121,9 @@ class SigmaClient:
             self._cache_invalidate_route(resource)
         synonyms = set(self._ALIASES.get(resource, (resource,)))
         candidates: list[str] = []
+        configured = self._sigma_route(resource, "/" + resource)
+        if configured not in candidates:
+            candidates.append(configured)
         for route in self.discover_routes():
             clean = route.replace("{id}", "").rstrip("/")
             last_seg = clean.rsplit("/", 1)[-1].lower()
@@ -1239,7 +1278,7 @@ class SigmaClient:
         raise last
 
     def list_resellers(self) -> list[dict]:
-        rows = self._list("/resellers", "resellers")
+        rows = self._list(self._sigma_route("resellers", "/resellers"), "resellers")
         # v31: guarda a última lista lida — é dela que a criação
         # aprende o valor real da permissão, sem chamada extra
         # (o motor já lista antes de criar, anti-duplicado).
@@ -1531,53 +1570,70 @@ class SigmaClient:
         return []
 
     def _role_attempts(self, target_label: str):
-        """Atualizações conhecidas pra tentar, em ordem:
-        lista -> detalhe -> bundle -> rotas de opções -> rótulo.
-        Cada item é o dict que entra no payload (role + campo
-        de origem quando ele não é role)."""
+        """Permissão em ordem segura.
+
+        v43: para Revenda, a ordem remota validada manda e o
+        padrão embutido começa com o provado em entrega real
+        (``reseller`` minúsculo), depois ``Reseller``/``Revenda``.
+        Valores aprendidos da lista/detalhe/bundle/opções entram
+        depois como reservas, sem apagar nenhuma representação.
+        Master mantém o aprendizado pelo próprio rótulo.
+        """
+        cfg = self._cfg()
+        configured: list[dict] = []
+        if target_label == "Revenda":
+            configured = [{"role": role}
+                          for role in cfg["role_candidates"]]
+        elif target_label == "Revenda Master":
+            configured = [{"role": role} for role in
+                          cfg["master_role_candidates"]]
         cached = self._role_cache.get(target_label)
-        if cached:
-            return [dict(a) for a in cached]
-        rows = getattr(self, "_last_resellers", None)
-        if rows is None:
-            try:
-                rows = self.list_resellers()
-            except Exception as exc:
-                self._diag("Não deu pra aprender a permissão da "
-                           f"lista ({type(exc).__name__})")
-                rows = []
-        self._diag(self._perm_summary(
-            rows, "lista de revendas"))
-        pairs = self._role_values_from(rows, target_label)
-        source = "lista de revendas"
-        if not pairs:
-            pairs = self._role_from_details(rows, target_label)
-            source = "detalhe de revenda existente"
-        if not pairs:
-            pairs = self._role_from_bundle(target_label)
-            source = "opções do formulário (bundle)"
-        if not pairs:
-            pairs = self._role_from_option_routes(target_label)
-            source = "rota de opções do painel"
+        learned: list[dict] = [dict(a) for a in cached] if cached else []
+        if not learned and cfg["flags"].get(
+                "role_bundle_search", True):
+            rows = getattr(self, "_last_resellers", None)
+            if rows is None:
+                try:
+                    rows = self.list_resellers()
+                except Exception as exc:
+                    self._diag("Não deu pra aprender a permissão da "
+                               f"lista ({type(exc).__name__})")
+                    rows = []
+            self._diag(self._perm_summary(
+                rows, "lista de revendas"))
+            pairs = self._role_values_from(rows, target_label)
+            source = "lista de revendas"
+            if not pairs:
+                pairs = self._role_from_details(rows, target_label)
+                source = "detalhe de revenda existente"
+            if not pairs:
+                pairs = self._role_from_bundle(target_label)
+                source = "opções do formulário (bundle)"
+            if not pairs:
+                pairs = self._role_from_option_routes(target_label)
+                source = "rota de opções do painel"
+            for value, key in pairs:
+                update = {"role": value}
+                if key not in ("role", "value", "code", "key", "id"):
+                    update[key] = value
+                if update not in learned:
+                    learned.append(update)
+            if learned:
+                self._diag(
+                    f"Permissão {target_label} aprendida = "
+                    f"{learned[0]['role']!r} (de {source})")
+                self._role_cache[target_label] = [
+                    dict(a) for a in learned]
+                self._cache_save()
         attempts: list[dict] = []
-        for value, key in pairs:
-            update = {"role": value}
-            if key not in ("role", "value", "code", "key", "id"):
-                update[key] = value
+        for update in configured + learned + [
+                {"role": target_label}]:
             if update not in attempts:
-                attempts.append(update)
-        if attempts:
+                attempts.append(dict(update))
+        if target_label == "Revenda":
             self._diag(
-                f"Permissão {target_label} no painel = "
-                f"{attempts[0]['role']!r} (aprendido de {source})")
-            self._role_cache[target_label] = [
-                dict(a) for a in attempts]
-        else:
-            self._diag(
-                f"Valor interno da permissão {target_label} não "
-                "apareceu em lista/detalhe/bundle/opções — "
-                "tentando só o rótulo conhecido, sem chutar")
-        attempts.append({"role": target_label})
+                "Permissão Revenda ordem v43: "
+                + " > ".join(str(a["role"]) for a in attempts[:6]))
         return attempts
 
     def _role_candidates(self, target_label: str) -> list:
@@ -1734,7 +1790,7 @@ class SigmaClient:
                 f"{payload.get('role')!r}, campos="
                 + ",".join(sorted(payload)))
             try:
-                return self.call("POST", "/resellers", payload)
+                return self.call("POST", self._sigma_route("resellers", "/resellers"), payload)
             except DeliveryError as exc:
                 last = exc
                 if exc.step in ("sessao-expirada", "api-rate",
@@ -1900,8 +1956,10 @@ class SigmaClient:
         path = re.sub(r":(?:id|reseller\w*|user\w*)", "{id}", path)
         path = re.sub(r"\{(?:reseller\w*|user\w*|uuid)\}",
                       "{id}", path)
-        if path.startswith(PANEL):
-            path = path[len(PANEL):]
+        path = re.sub(
+            r"^https://(?:[a-z0-9-]+\.)*"
+            r"(?:starcontrole\.top|xprosoftware\.com\.br)",
+            "", path)
         if "://" in path or " " in path or "\\" in path:
             return None
         if not re.fullmatch(r"[A-Za-z0-9_./{}@\-]+", path):
@@ -2168,8 +2226,30 @@ class SigmaClient:
             except Exception:
                 pass
         by_key: dict[tuple, dict] = {}
+        cfg = self._cfg()
+        configured = cfg.get(
+            "credit_remove_routes" if action == "remove"
+            else "credit_add_routes") or []
+        for i, route in enumerate(configured):
+            method, path = route[0], route[1]
+            cand = {
+                "method": method, "path": path,
+                "amount_keys": [], "type_key": None,
+                "type_value": None, "id_key": None,
+                "source": "config-remota-v43",
+                "score": 2000 - i,
+                "neutral": self._credit_action_of(path) is None}
+            if method == "PATCH" and path == "/resellers/{id}":
+                cand.update({
+                    "kind": "edit", "variant": "patch-credits",
+                    "amount_keys": ["credits"],
+                    "body": ({"username": username or "",
+                              "credits": target}
+                             if target is not None else None),
+                    "neutral": False})
+            by_key[(method, path)] = cand
         proven = self._CREDIT_PROVEN_ROUTE.get(action)
-        if proven:
+        if proven and proven not in by_key:
             by_key[proven] = {
                 "method": proven[0], "path": proven[1],
                 "amount_keys": [], "type_key": None,
@@ -2185,7 +2265,9 @@ class SigmaClient:
                           "neutral": self._credit_action_of(
                               ok[1]) is None}
         rejected: list = []
-        for text in self._bundle_texts:
+        bundle_texts = self._bundle_texts if cfg["flags"].get(
+            "credit_bundle_search", True) else []
+        for text in bundle_texts:
             for cand in self._credit_candidates_from_text(
                     text, action, rejected):
                 # v34/v35: sem contexto do modal, sem caminho
@@ -2207,7 +2289,8 @@ class SigmaClient:
                 if key not in by_key or cand["score"] > \
                         by_key[key]["score"]:
                     by_key[key] = cand
-        for route in self._routes:
+        for route in (self._routes if cfg["flags"].get(
+                "credit_bundle_search", True) else []):
             path = self._normalize_credit_path(route)
             if not path or "reseller" not in norm(path):
                 # Mapa sem contexto: só caminho de revenda.
@@ -2287,7 +2370,7 @@ class SigmaClient:
                 cand["path"] = cand["path"][4:]
             out.append(cand)
         out.sort(key=lambda c: -c["score"])
-        return out[:12]
+        return out[:self._cfg()["limits"]["credit_max_candidates"]]
 
     def _fetch_credit_chunks(self) -> int:
         """Chunk preguiçoso da tela de revendas pode não ter
@@ -2311,13 +2394,13 @@ class SigmaClient:
         attempts = 0
         kept: list[str] = []
         for name in names:
-            if fetched >= 32 or attempts >= 64:
+            if fetched >= self._cfg()["limits"]["bundle_chunk_limit"] or attempts >= 64:
                 break
             self._fetched_chunks.add(name)
             attempts += 1
             try:
                 resp = self._http(
-                    "GET", urljoin(f"{PANEL}/", name), timeout=30)
+                    "GET", urljoin(f"{self._panel()}/", name), timeout=30)
             except Exception:
                 continue
             if getattr(resp, "status_code", 200) >= 400:
@@ -2897,12 +2980,19 @@ class SigmaClient:
         continuam de reserva se a provada falhar/vier vazia.
         Só leitura, teto de 10."""
         self._cache_load()
-        out: list[str] = [f"/customers/{cid}"]
+        cfg = self._cfg()
+        out: list[str] = [
+            route.replace("{id}", str(cid))
+            for route in cfg["details_routes"]]
         if self._details_route and \
                 self._details_route != "/customers/{id}":
             out.append(self._details_route.replace(
                 "{id}", str(cid)))
-        for route in self.discover_routes():
+        try:
+            discovered = self.discover_routes()
+        except Exception:
+            discovered = []
+        for route in discovered:
             if "{id}" not in route:
                 continue
             low = route.lower()
@@ -2915,14 +3005,8 @@ class SigmaClient:
                 path = path[4:]
             if path not in out:
                 out.append(path)
-        # Reservas: details/playlist/message antes das demais,
-        # mas a provada /customers/{id} fica pinada em primeiro.
-        head, tail = out[:1], out[1:]
-        tail.sort(key=lambda p: 0 if any(
-            w in p.lower() for w in
-            ("detail", "detalhe", "playlist", "message",
-             "mensagem", "share", "copy", "template")) else 1)
-        out = head + tail
+        # v43: ordem remota validada manda; descobertas entram
+        # depois como reservas, sem apagar rota antiga.
         for path in (f"/customers/{cid}/details",
                      f"/customers/{cid}/detail",
                      f"/customers/{cid}/playlist",
@@ -2931,7 +3015,7 @@ class SigmaClient:
                      f"/customer/{cid}"):
             if path not in out:
                 out.append(path)
-        return out[:10]
+        return out[:self._cfg()["limits"]["details_max_routes"]]
 
     def customer_details(self, row: dict) -> dict:
         """Detalhes do cliente: caça o bloco verbatim do painel
@@ -3001,8 +3085,10 @@ class SigmaClient:
                     self._details_route = template
                     self._cache_save()
                 return merged
-            if path == f"/customers/{cid}" and len(node) >= 8 \
-                    and merged.get("username"):
+            if self._cfg()["flags"].get(
+                    "details_fast_path", True) and \
+                    path == f"/customers/{cid}" and \
+                    len(node) >= 8 and merged.get("username"):
                 # v41: linha completa da rota provada basta —
                 # entrega montada já provada no aparelho; sondar
                 # details/playlist/message só gastava ~3,2s.
@@ -3082,16 +3168,17 @@ class SigmaClient:
         # tenta a rota de clientes do mapa do bundle (sinônimos).
         self._cache_load()
         cached = self._route_cache.get("customers")
+        configured = self._sigma_route("customers", "/customers")
         first = cached if cached and "?" not in cached \
-            else "/customers"
+            else configured
         try:
             return self._create_customer_at(first, body)
         except DeliveryError as exc:
             if exc.status not in (403, 404, 405):
                 raise
-            if first != "/customers":
+            if first != configured:
                 self._cache_invalidate_route("customers")
-                return self._create_customer_at("/customers", body)
+                return self._create_customer_at(configured, body)
             synonyms = set(self._ALIASES["customers"])
             for route in self.discover_routes():
                 clean = route.replace("{id}", "").rstrip("/")
@@ -3101,7 +3188,7 @@ class SigmaClient:
                 path = clean
                 if self.base and path.startswith(self.base + "/"):
                     path = path[len(self.base):]
-                if path == "/customers":
+                if path == configured:
                     continue
                 self._diag(f"Rota reserva de clientes: "
                            f"{self.base}{path} (principal recusou)")

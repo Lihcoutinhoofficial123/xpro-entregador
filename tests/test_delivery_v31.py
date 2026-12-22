@@ -75,9 +75,10 @@ class TestV31(unittest.TestCase):
             {"username": "eu3419", "password": "Star1234",
              "role": "Revenda", "credits": 10})
         self.assertEqual(created["data"]["username"], "eu3419")
-        # Primeira tentativa já vai com o valor real, sem 400.
-        self.assertEqual(len(sigma.posts), 1)
-        self.assertEqual(sigma.posts[0][2]["role"], "RESELLER")
+        # v43: provado reseller primeiro; aprendido é reserva.
+        self.assertEqual([p[2]["role"] for p in sigma.posts],
+                         ["reseller", "Reseller", "Revenda",
+                          "RESELLER"])
 
     def test_400_troca_representacao_conhecida(self):
         # Lista com dois valores pro mesmo rótulo: o primeiro
@@ -94,7 +95,9 @@ class TestV31(unittest.TestCase):
              "role": "Revenda", "credits": 10})
         self.assertEqual(created["data"]["role"], "RESELLER")
         roles = [p[2]["role"] for p in sigma.posts]
-        self.assertEqual(roles, ["OLD_RESELLER", "RESELLER"])
+        self.assertEqual(roles, ["reseller", "Reseller",
+                                 "Revenda", "OLD_RESELLER",
+                                 "RESELLER"])
 
     def test_sem_valor_conhecido_para_sem_chutar(self):
         # Lista vazia: só o rótulo é conhecido; recusado, para.
@@ -105,7 +108,7 @@ class TestV31(unittest.TestCase):
                  "role": "Revenda", "credits": 10})
         self.assertEqual(ctx.exception.status, 400)
         self.assertEqual([p[2]["role"] for p in sigma.posts],
-                         ["Revenda"])
+                         ["reseller", "Reseller", "Revenda"])
 
     def test_master_so_acima_de_50(self):
         # Alvo Master aprende o valor do rótulo Master, nunca
@@ -115,7 +118,7 @@ class TestV31(unittest.TestCase):
             {"username": "masterx1", "password": "Star1234",
              "role": "Revenda Master", "credits": 60})
         self.assertEqual(created["data"]["role"], "MASTER")
-        self.assertEqual(sigma.posts[0][2]["role"], "MASTER")
+        self.assertEqual(sigma.posts[-1][2]["role"], "MASTER")
 
     def test_pre1_da_fila_entrega_sozinho(self):
         class FakeHttp:

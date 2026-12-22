@@ -167,3 +167,16 @@ revenda-identidade. Agora o digitado manda normalizado
 com e-mail cadastrado diferente não bloqueia nem reaproveita
 painel novo explicitamente pedido, e cache divergente do
 pedido é ignorado. Mesmo package/assinatura/dados.
+
+## v43 — role provado + configuração remota segura
+Log v42: username `teste2xpro` correto, mas role `Revenda`
+recusado (400 sem permissão). v43 tenta `reseller` minúsculo
+primeiro (provado em entrega real), depois `Reseller`/`Revenda`
+e valores aprendidos como reservas. A lojinha publica
+`GET /api/entregador/config` somente leitura, sem segredo:
+ordem de role, rotas de créditos/detalhes, tempos de
+polling/debounce/backoff/tentativas e flags. O app valida
+tudo, guarda a última config boa no SQLite, espelha
+debounce/flag do Gmail pro listener Java e volta ao padrão
+embutido se rede/JSON/valores falharem. Código novo continua
+exigindo APK; esses ajustes não. Mesmo package/assinatura/dados.

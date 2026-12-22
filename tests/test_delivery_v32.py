@@ -106,8 +106,9 @@ class TestV32(unittest.TestCase):
         sigma = FakeSigma()
         created = sigma.create_reseller(dict(BODY))
         self.assertEqual(created["data"]["username"], "eu3419")
-        self.assertEqual(len(sigma.posts), 1)
-        post = sigma.posts[0][2]
+        self.assertEqual([p[2]["role"] for p in sigma.posts],
+                         ["reseller", "Reseller", "Revenda", 7])
+        post = sigma.posts[-1][2]
         self.assertEqual(post["role"], 7)
         # Formulário: Revenda Master já preenchido + país,
         # valores das revendas existentes.
@@ -116,7 +117,7 @@ class TestV32(unittest.TestCase):
         log = "\n".join(sigma.diag)
         self.assertIn("Campos de permissão em lista", log)
         self.assertIn("permission.id=7", log)
-        self.assertIn("aprendido de lista", log)
+        self.assertIn("aprendida", log)
         # Log sanitizado: sem e-mail/username/id do master.
         self.assertNotIn("exemplo.com", log)
         self.assertNotIn("revendaum", log)
@@ -132,7 +133,7 @@ class TestV32(unittest.TestCase):
                              "role_name": "Revenda"}})
         created = sigma.create_reseller(dict(BODY))
         self.assertEqual(created["data"]["username"], "eu3419")
-        self.assertEqual(sigma.posts[0][2]["role"], 3)
+        self.assertEqual(sigma.posts[-1][2]["role"], 3)
         self.assertIn("/resellers/11", sigma.gets)
         self.assertIn("detalhe", "\n".join(sigma.diag))
 
@@ -159,7 +160,7 @@ class TestV32(unittest.TestCase):
         sigma.base = "/api"  # base provada no aparelho
         created = sigma.create_reseller(dict(BODY))
         self.assertEqual(created["data"]["username"], "eu3419")
-        self.assertEqual(sigma.posts[0][2]["role"], 5)
+        self.assertEqual(sigma.posts[-1][2]["role"], 5)
 
     def test_sem_valor_conhecido_loga_campos_e_nao_chuta(self):
         rows = [{"id": 11, "username": "revendaum",
@@ -169,19 +170,19 @@ class TestV32(unittest.TestCase):
         with self.assertRaises(DeliveryError) as ctx:
             sigma.create_reseller(dict(BODY))
         self.assertEqual(ctx.exception.status, 400)
-        # Só o rótulo conhecido foi tentado, nada inventado.
+        # v43: ordem provada/remota, nada além dela inventado.
         self.assertEqual([p[2]["role"] for p in sigma.posts],
-                         ["Revenda"])
+                         ["reseller", "Reseller", "Revenda"])
         log = "\n".join(sigma.diag)
         self.assertIn("role=Revenda", log)
-        self.assertIn("não apareceu", log)
+        self.assertIn("ordem v43", log)
 
     def test_master_aprende_valor_dele(self):
         sigma = FakeSigma(aceita=8)
         created = sigma.create_reseller(
             {"username": "masterx1", "password": "Star1234",
              "role": "Revenda Master", "credits": 60})
-        self.assertEqual(sigma.posts[0][2]["role"], 8)
+        self.assertEqual(sigma.posts[-1][2]["role"], 8)
         self.assertEqual(created["data"]["username"], "masterx1")
 
     def test_pre1_da_fila_entrega_sozinho(self):

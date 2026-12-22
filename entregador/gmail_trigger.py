@@ -29,11 +29,12 @@ STATE_FILE = "gmail_listener_state"
 
 
 def should_wake(package: str, last_wake_at: float,
-                now: float) -> bool:
+                now: float,
+                debounce_seconds: int = DEBOUNCE_SECONDS) -> bool:
     """Só Gmail acorda; rajada dentro do debounce = um despertar."""
     if package != GMAIL_PACKAGE:
         return False
-    if last_wake_at and now - last_wake_at < DEBOUNCE_SECONDS:
+    if last_wake_at and now - last_wake_at < debounce_seconds:
         return False
     return True
 

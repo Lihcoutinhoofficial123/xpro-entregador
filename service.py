@@ -20,6 +20,7 @@ from entregador.engine import Engine
 from entregador.gmail_trigger import (STATE_FILE, WAKE_FILE,
                                       gmail_proven, read_signal)
 from entregador.lojinha import Lojinha
+from entregador.remote_config import cached_config
 from entregador.rules import PANEL
 from entregador.sigma import SigmaClient
 from entregador.state import State
@@ -113,7 +114,7 @@ def make_engine(state: State, gen: str) -> Engine:
         email=email, password=state.get("password"), token=token,
         tokens=sessao["tokens"], user_agent=sessao["user_agent"],
         transport=WebViewTransport(
-            PANEL, context, on_diag=lambda m: state.log(m)),
+            cached_config(state)["endpoints"]["sigma_panel_url"], context, on_diag=lambda m: state.log(m)),
         base=state.get("sigma_base"),
         on_session=lambda c, t: state.save_session(email, c, t),
         on_diag=lambda m: state.log(m),
@@ -301,7 +302,8 @@ def main():
                 # v40/v41: 5s sem prova, 30s com Gmail provado;
                 # sono interrompível ao desligar/trocar geração/
                 # login novo/notificação do Gmail.
-                sleep_interruptible(poll_delay(0, proven))
+                sleep_interruptible(poll_delay(
+                        0, proven, cached_config(state)))
             except Exception as exc:
                 errors += 1
                 _safe(lambda: state.log(
@@ -309,7 +311,8 @@ def main():
                 if engine is not None:
                     engine.sigma.logged_in = False
                     engine = None
-                sleep_interruptible(poll_delay(errors))
+                sleep_interruptible(poll_delay(
+                    errors, config=cached_config(state)))
     except Exception as exc:
         # Última rede: registra e sai limpo, sem crash em loop.
         _safe(lambda: state.log(

@@ -27,10 +27,10 @@ class TestPollingV40(unittest.TestCase):
         service = (ROOT / "service.py").read_text(encoding="utf-8")
         main = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn(
-            "sleep_interruptible(poll_delay(0, proven))", service)
-        self.assertIn("sleep_interruptible(poll_delay(errors))", service)
+            "0, proven, cached_config(state)", service)
+        self.assertIn("errors, config=cached_config(state)", service)
         self.assertIn(
-            "poll_delay(errors, self._gmail_is_proven())", main)
+            "poll_delay(errors, self._gmail_is_proven(),", main)
         # Login Sigma recusado continua protegido em 30s: acelerar
         # a fila não pode virar martelada de login no painel.
         self.assertEqual(main.count("time.sleep(30)"), 2)

@@ -16,6 +16,7 @@ from pathlib import Path
 
 class State:
     def __init__(self, path: str | Path):
+        self.path = Path(path)
         self.db = sqlite3.connect(str(path), check_same_thread=False,
                                   timeout=10)
         self._lock = threading.RLock()
