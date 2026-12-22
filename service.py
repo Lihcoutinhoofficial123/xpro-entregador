@@ -15,7 +15,7 @@ print("XPRO service.py importando", flush=True)
 import time
 from pathlib import Path
 
-from entregador.background import backoff_delay, crash_wait, should_run
+from entregador.background import crash_wait, poll_delay, should_run
 from entregador.engine import Engine
 from entregador.lojinha import Lojinha
 from entregador.rules import PANEL
@@ -261,7 +261,9 @@ def main():
                     engine_session_at)
                 _safe(lambda: state.set("needs_human", "0"))
                 errors = 0
-                sleep_interruptible(backoff_delay(0))
+                # v40: 5s só ligado e sem painel aberto; o sono é
+                # interrompível ao desligar/trocar geração/login novo.
+                sleep_interruptible(poll_delay(0))
             except Exception as exc:
                 errors += 1
                 _safe(lambda: state.log(
@@ -269,7 +271,7 @@ def main():
                 if engine is not None:
                     engine.sigma.logged_in = False
                     engine = None
-                sleep_interruptible(backoff_delay(errors))
+                sleep_interruptible(poll_delay(errors))
     except Exception as exc:
         # Última rede: registra e sai limpo, sem crash em loop.
         _safe(lambda: state.log(

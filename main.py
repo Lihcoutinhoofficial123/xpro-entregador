@@ -24,6 +24,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 
 from entregador import __version__
+from entregador.background import poll_delay
 from entregador.app_rules import (BATTERY_ASK, BATTERY_INTENTS,
                                   BATTERY_MANUAL, BATTERY_OK,
                                   BATTERY_SETTINGS, format_log_tail,
@@ -538,6 +539,7 @@ class EntregadorApp(App):
     def _loop(self, gen, creds):
         engine = self._engine(creds)
         session_at = self.state.get("sigma_session_at")
+        errors = 0
         engine.log("Entregador ligado")
         while self.running and gen == self._loop_gen:
             if self._webview is not None or self._opening:
@@ -563,9 +565,13 @@ class EntregadorApp(App):
             try:
                 with self._run_lock:
                     engine.run_once()
+                errors = 0
             except Exception as exc:
+                errors += 1
                 engine.log(f"Erro na vigia: {exc}")
-            time.sleep(30)
+            # v40: fallback da tela usa o mesmo ritmo do serviço:
+            # 5s ligado; erro/offline cai no backoff, sem martelar.
+            time.sleep(poll_delay(errors))
         if gen == self._loop_gen:
             engine.log("Entregador desligado")
 

@@ -13,7 +13,7 @@ class TestBackground(unittest.TestCase):
 
     def test_backoff_cresce_e_trava(self):
         self.assertEqual([backoff_delay(n) for n in (1, 2, 3, 4, 5, 9)],
-                         [30, 60, 120, 240, 300, 300])
+                         [15, 30, 60, 120, 300, 300])
 
     def test_heartbeat(self):
         self.assertTrue(service_alive(1000, 1100))

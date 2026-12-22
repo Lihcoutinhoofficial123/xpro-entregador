@@ -6,8 +6,8 @@ rede e quando a vigia deve estar de pé.
 """
 from __future__ import annotations
 
-CHECK_INTERVAL = 30          # segundos entre verificações da fila
-BACKOFF_STEPS = (30, 60, 120, 240, 300)  # teto 5 min, sem martelar
+CHECK_INTERVAL = 5           # v40: fila a cada 5s, só com vigia ligada
+BACKOFF_STEPS = (15, 30, 60, 120, 300)  # erro/offline: teto 5 min
 HEARTBEAT_STALE = 120        # sem batimento há 2 min = serviço caído
 
 
@@ -17,6 +17,17 @@ def backoff_delay(consecutive_errors: int) -> int:
         return CHECK_INTERVAL
     idx = min(consecutive_errors - 1, len(BACKOFF_STEPS) - 1)
     return BACKOFF_STEPS[idx]
+
+
+def poll_delay(consecutive_errors: int = 0) -> int:
+    """Intervalo único da fila (serviço e fallback da tela).
+
+    Normal: 5s para o pedido não esperar até 30s só para ser
+    visto. Erro/offline: backoff 15s→5min, sem busy loop e sem
+    martelar a Cloudflare. Desligado/painel aberto nem chega aqui:
+    os loops param/esperam antes de consultar a fila.
+    """
+    return backoff_delay(consecutive_errors)
 
 
 def service_alive(heartbeat_at: float, now: float) -> bool:

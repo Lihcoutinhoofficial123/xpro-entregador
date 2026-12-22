@@ -123,3 +123,17 @@ reprova/relista uma vez; POST ambíguo nunca repete e mantém
 marcador anti-duplicação. Suíte com regressões v39.
 Falta provar no aparelho: instalar por cima, um teste grátis
 com número fictício e medir 10-15s com cache aquecido.
+
+## v40 — polling da fila em 5s com backoff
+v39 com cache aquecido entregou em 45,1s; o pedido podia esperar
+até 30s só para ser visto, pois serviço e fallback da tela
+dormiam 30s entre consultas. v40 usa um ritmo único
+(`poll_delay`): 5s com entregador ligado e painel fechado;
+erro/offline sobe 15s→30s→60s→120s→300s. Painel aberto/login
+continua sem consultar a fila, e login Sigma recusado continua
+em 30s. Normalmente há um vigia só (serviço; tela é fallback se
+o serviço não provar vida). Teto teórico ligado 24h: antes
+2.880 consultas/dia, v40 17.280/dia, sem contar o tempo da
+requisição. Sem long-poll/ETag: o cliente atual não tem esse
+contrato confirmado com a lojinha, então não foi inventado.
+Mesmo package/assinatura, caches v39 preservados.
