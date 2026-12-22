@@ -26,6 +26,7 @@ from .mensalista import LEGACY_UNIT_VALUES
 from .rules import (LIST_MONTHS, MENSALISTA_ADESAO, PANEL, POS_VALUE,
                     PRE_CREDITS, POS_INITIAL_CREDITS, choose_package,
                     derive_user, format_customer_block, next_due_day3,
+                    sanitize_user,
                     block_is_complete, norm, package_diag,
                     package_score,
                     packages_diag_lines, partner_apps_from,
@@ -195,10 +196,11 @@ class Engine:
         """
         rows = [r for r in self.sigma.list_resellers()
                 if isinstance(r, dict) and r.get("username")]
-        usernames = {norm(u) for u in (
-            saved_user, desired,
-            derive_user(order, with_suffix=True))
-            if u and valid_user(u)}
+        suffix_user = derive_user(order, with_suffix=True)
+        usernames = {norm(u) for u in (desired, suffix_user)
+                     if u and valid_user(u)}
+        explicit = bool(sanitize_user(
+            str(order.get("username") or "")))
         email = norm(str(order.get("email") or ""))
         phone = self._phone_key(order.get("phone")
                                 or order.get("whatsapp"))
@@ -206,20 +208,39 @@ class Engine:
         how: dict[str, set] = {}
         for row in rows:
             key = norm(str(row.get("username")))
+            row_email = norm(str(row.get("email") or ""))
             hits = set()
             if key in usernames:
                 hits.add("username")
-            if email and norm(str(row.get("email") or "")) == email:
+            elif (saved_user and key == norm(saved_user)
+                    and (not explicit or key in usernames
+                         or (email and row_email == email))):
+                # Cache deste pedido só manda se bate com o
+                # usuário pedido ou com o e-mail do pedido.
+                # Cache divergente (bug v41) é ignorado.
+                hits.add("username")
+            if email and row_email == email:
                 hits.add("email")
             if phone and phone == self._phone_key(
                     row.get("whatsapp") or row.get("phone")):
-                hits.add("whatsapp")
+                # v42: WhatsApp sozinho, com e-mail cadastrado
+                # diferente e username novo explicitamente
+                # pedido, é conta anterior de outra compra —
+                # não bloqueia nem reaproveita o painel novo.
+                if not (explicit and "username" not in hits
+                        and "email" not in hits
+                        and row_email and email
+                        and row_email != email):
+                    hits.add("whatsapp")
             if hits:
                 matched[key] = row
                 how[key] = hits
         if not matched:
             return None
-        if saved_user and norm(saved_user) in matched:
+        if (saved_user and norm(saved_user) in matched
+                and (not explicit
+                     or norm(saved_user) in usernames
+                     or "email" in how[norm(saved_user)])):
             # Criada/redefinida por este pedido antes: é dele.
             return matched[norm(saved_user)]
         if len(matched) > 1:

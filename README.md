@@ -158,3 +158,12 @@ Mesmo package/assinatura/dados. Falta provar no aparelho:
 instalar por cima sem desinstalar, liberar o acesso a
 notificações, e-mail de teste acordando a fila e teste grátis
 medindo pedido→entrega.
+
+## v42 — usuário de revenda com espaço normalizado
+Pedido real 2026-12-22: username "teste 2xpro" caiu na conta
+anterior (mesmo WhatsApp, outro e-mail) e bloqueou em
+revenda-identidade. Agora o digitado manda normalizado
+("teste2xpro") na lojinha e no entregador; WhatsApp sozinho
+com e-mail cadastrado diferente não bloqueia nem reaproveita
+painel novo explicitamente pedido, e cache divergente do
+pedido é ignorado. Mesmo package/assinatura/dados.

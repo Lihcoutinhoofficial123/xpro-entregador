@@ -73,17 +73,19 @@ def derive_user(order: dict, with_suffix: bool = False) -> str:
     'eu') completa com NÚMEROS até 6 (ex.: eu1234), dígitos
     tirados do id do pedido pra retry cair no mesmo usuário
     (anti-duplicado confere na lista antes de criar).
-    'teste willian' (com espaço) nunca vai pro painel: aí o
-    e-mail manda, como antes.
+    v42: espaço/acento/símbolo no digitado é removido e o
+    digitado continua mandando ('teste 2xpro' -> 'teste2xpro');
+    e-mail só é reserva quando nada aproveitável foi digitado.
+    Nunca cai para usuário de pedido anterior/cache.
     """
     typed = str(order.get("username") or "").strip().lower()
     clean = sanitize_user(typed)
-    if clean and clean == typed:
+    if clean:
         base = clean
     else:
         email = str(order.get("email") or "").strip().lower()
         local = email.split("@")[0] if "@" in email else ""
-        base = sanitize_user(local) or clean or sanitize_user(
+        base = sanitize_user(local) or sanitize_user(
             str(order.get("name") or ""))
     if len(base) < 6:
         digits = re.sub(r"\D", "", str(order.get("id") or ""))

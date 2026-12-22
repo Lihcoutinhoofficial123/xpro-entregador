@@ -108,7 +108,7 @@ class TestEngine(unittest.TestCase):
         return Engine(self.state, sigma, Lojinha("secret", FakeHttp()))
 
     def test_existente_saldo5_reaproveita(self):
-        sigma = FakeSigma([{"id": 1, "username": "revendedor",
+        sigma = FakeSigma([{"id": 1, "username": "testewillian",
                             "credits": 5}])
         self.state.set(f"revenda-pass:{ORDER['id']}", "Star1234")
         r = self.engine(sigma).deliver_reseller(dict(ORDER))
@@ -128,12 +128,12 @@ class TestEngine(unittest.TestCase):
     def test_existente_sem_senha_redefine_sem_duplicar(self):
         # v11: pre1 já existe saldo 5 sem senha salva -> redefine
         # pela sessão e entrega essa, nunca cria outra.
-        sigma = FakeSigma([{"id": 1, "username": "revendedor",
+        sigma = FakeSigma([{"id": 1, "username": "testewillian",
                             "credits": 5}])
         r = self.engine(sigma).deliver_reseller(dict(ORDER))
         self.assertEqual(sigma.created, 0)
-        self.assertEqual(r["u"], "revendedor")
-        self.assertEqual(sigma.reset[0]["username"], "revendedor")
+        self.assertEqual(r["u"], "testewillian")
+        self.assertEqual(sigma.reset[0]["username"], "testewillian")
         self.assertEqual(r["p"], sigma.reset[1])
 
     def test_pos_pago_modelo_unico(self):
@@ -170,7 +170,7 @@ class TestEngine(unittest.TestCase):
         # Já existe no Sigma com valor do modelo antigo: reaproveita
         # sem criar outra, sem reescrever o valor dele e sem
         # anunciar modelo único pra ele.
-        sigma = FakeSigma([{"id": 1, "username": "revendedor",
+        sigma = FakeSigma([{"id": 1, "username": "testewillian",
                             "credits": 100, "membership_cost": 7}])
         r = self.engine(sigma).deliver_reseller(
             dict(ORDER, plan="pos"))
@@ -188,13 +188,13 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(sigma.customers, 1)
 
     def test_fila_completa_fulfill(self):
-        sigma = FakeSigma([{"id": 1, "username": "revendedor",
+        sigma = FakeSigma([{"id": 1, "username": "testewillian",
                             "credits": 5}])
         self.state.set(f"revenda-pass:{ORDER['id']}", "Star1234")
         http = FakeHttp()
         eng = Engine(self.state, sigma, Lojinha("secret", http))
         self.assertEqual(eng.run_once(), 1)
-        self.assertEqual(http.fulfilled[0][1]["u"], "revendedor")
+        self.assertEqual(http.fulfilled[0][1]["u"], "testewillian")
 
     def test_fulfill_manda_email_buyer_nos_tres_produtos(self):
         # v12 entregou mas o e-mail não chegou: faltava a flag

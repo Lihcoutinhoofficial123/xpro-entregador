@@ -13,8 +13,12 @@ ORDER = {"id": "21cacadf-f652-4876-ae49-3c55a4e7b146",
 
 
 class TestRules(unittest.TestCase):
-    def test_usuario_do_email_sem_espaco(self):
-        self.assertEqual(derive_user(ORDER), "revendedor")
+    def test_usuario_digitado_com_espaco_normaliza(self):
+        self.assertEqual(derive_user(ORDER), "testewillian")
+        self.assertEqual(
+            derive_user({"username": "teste 2xpro",
+                         "email": "outro@exemplo.com"}),
+            "teste2xpro")
         self.assertTrue(valid_user(derive_user(ORDER, with_suffix=True)))
 
     def test_usuario_curto_completa(self):
