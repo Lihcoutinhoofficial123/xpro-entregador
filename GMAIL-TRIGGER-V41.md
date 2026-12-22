@@ -1,12 +1,20 @@
 # v41 — gatilho Gmail para acordar a fila (desenho, não forçado na v40)
 
-## Ideia
-Quando cair notificação do Gmail de pedido/teste, o Entregador
-acorda e confere `/api/pending` na hora, em vez de consultar a
-Cloudflare a cada 5s o dia inteiro. A notificação é só gatilho:
-o app não lê e-mail, não guarda credencial Gmail e não usa o
-conteúdo para entregar. Quem manda continua sendo a fila da
-lojinha, com trava anti-duplicação e marcador do pedido.
+## Ideia — modelo dual original do Willian
+O desenho original era este: ao criar pedido/teste na landing
+page, o e-mail de retorno cai no Gmail e serve de gatilho para
+o Entregador ir direto conferir a fila e entregar. A verificação
+periódica da fila é a reserva, para nenhum pedido ficar perdido
+se o e-mail atrasar, não notificar ou o listener estiver fora.
+Preservar exatamente esse modelo dual gatilho + fallback
+anti-perda/anti-duplicação.
+
+Quando cair notificação do Gmail, o Entregador acorda e confere
+`/api/pending` na hora, em vez de consultar a Cloudflare a cada
+5s o dia inteiro. A notificação é só gatilho: o app não lê
+e-mail, não guarda credencial Gmail e não usa o conteúdo para
+entregar. Quem manda continua sendo a fila da lojinha, com trava
+anti-duplicação e marcador do pedido.
 
 ## Por que não entrou na v40
 Exige `NotificationListenerService`, acesso especial que o
