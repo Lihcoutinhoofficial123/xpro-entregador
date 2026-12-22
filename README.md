@@ -180,3 +180,11 @@ tudo, guarda a última config boa no SQLite, espelha
 debounce/flag do Gmail pro listener Java e volta ao padrão
 embutido se rede/JSON/valores falharem. Código novo continua
 exigindo APK; esses ajustes não. Mesmo package/assinatura/dados.
+
+## v44 — pausa presa destrava por versão/config
+Troca de versão do app, versão maior da configuração remota ou
+`reset_pauses` com nonce novo zeram uma vez contador/pausa de
+tentativas já gravados, sem apagar marcadores de criação/entrega.
+Tempos curtos de tentativa/pausa/refresh da config passam a ser
+aceitos para destravar fila sem APK novo. Mesmo
+package/assinatura/dados.

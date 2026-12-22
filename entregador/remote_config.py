@@ -1,4 +1,4 @@
-"""Configuração remota segura do entregador (v43).
+"""Configuração remota segura do entregador (v44).
 
 A lojinha publica só ajustes operacionais sem segredo. O app
 valida cada campo, guarda a última config boa no SQLite e volta
@@ -16,10 +16,13 @@ from typing import Any
 
 CONFIG_KEY = "remote_config_v43"
 CONFIG_AT_KEY = "remote_config_v43_at"
+APPLIED_VERSION_KEY = "remote_config_applied_version"
+APPLIED_RESET_KEY = "remote_config_applied_reset_pauses"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
-    "min_app_version": "43.0.0",
+    "min_app_version": "44.0.0",
+    "reset_pauses": "",
     "endpoints": {
         "lojinha_base": "https://xpro-lojinha.lihwilliannn.workers.dev",
         "lojinha_fallback_bases": [
@@ -297,6 +300,10 @@ def validate_config(raw: Any) -> dict[str, Any]:
     cfg["version"] = _int(raw.get("version"), 1, 1, 9999)
     cfg["min_app_version"] = _version_text(
         raw.get("min_app_version"), cfg["min_app_version"])
+    reset = raw.get("reset_pauses")
+    if isinstance(reset, str) and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", reset.strip()):
+        cfg["reset_pauses"] = reset.strip()
     endpoints = raw.get("endpoints")
     if isinstance(endpoints, dict):
         base = DEFAULT_CONFIG["endpoints"]
@@ -356,22 +363,22 @@ def validate_config(raw: Any) -> dict[str, Any]:
                 base["backoff_seconds"], 5, 900, 8),
             "attempt_waits_seconds": _int_list(
                 timings.get("attempt_waits_seconds"),
-                base["attempt_waits_seconds"], 10, 3600, 4),
+                base["attempt_waits_seconds"], 5, 3600, 4),
             "long_pause_seconds": _int(
                 timings.get("long_pause_seconds"),
-                base["long_pause_seconds"], 60, 86400),
+                base["long_pause_seconds"], 5, 86400),
             "panel_updating_pause_seconds": _int(
                 timings.get("panel_updating_pause_seconds"),
                 base["panel_updating_pause_seconds"], 60, 86400),
             "human_pause_seconds": _int(
                 timings.get("human_pause_seconds"),
-                base["human_pause_seconds"], 60, 86400),
+                base["human_pause_seconds"], 5, 86400),
             "http_timeout_seconds": _int(
                 timings.get("http_timeout_seconds"),
                 base["http_timeout_seconds"], 5, 120),
             "config_refresh_seconds": _int(
                 timings.get("config_refresh_seconds"),
-                base["config_refresh_seconds"], 60, 86400),
+                base["config_refresh_seconds"], 15, 86400),
         }
     limits = raw.get("limits")
     if isinstance(limits, dict):
@@ -408,6 +415,52 @@ def validate_config(raw: Any) -> dict[str, Any]:
             if isinstance(flags.get(key), bool):
                 cfg["flags"][key] = flags[key]
     return cfg
+
+
+def apply_pause_reset(state, cfg: dict[str, Any]) -> int:
+    """Zera pausas uma vez por versão/config ou nonce novo.
+
+    Config remota maior ou ``reset_pauses`` diferente do último
+    aplicado destrava pedidos presos por erro já corrigido, sem
+    apagar marcadores de criação/entrega (anti-duplicação intacta).
+    Retorna quantos pedidos tiveram pausa zerada.
+    """
+    try:
+        version = int(cfg.get("version") or 1)
+        applied_version = int(state.get(APPLIED_VERSION_KEY) or 0)
+    except Exception:
+        version, applied_version = 1, 0
+    reset = str(cfg.get("reset_pauses") or "")
+    applied_reset = ""
+    try:
+        applied_reset = state.get(APPLIED_RESET_KEY) or ""
+    except Exception:
+        pass
+    should_reset = version > applied_version or (
+        bool(reset) and reset != applied_reset)
+    zeradas = 0
+    if should_reset:
+        try:
+            zeradas = int(state.reset_attempts() or 0)
+        except Exception:
+            zeradas = 0
+        if zeradas:
+            try:
+                state.set_json("notif_estado", {})
+                state.set("queue_wake_at", str(int(time.time() * 1000)))
+                state.log(
+                    "Config remota nova/reset_pauses — pausa de "
+                    f"{zeradas} pedido(s) zerada, tentando de novo já")
+            except Exception:
+                pass
+    try:
+        if version > applied_version:
+            state.set(APPLIED_VERSION_KEY, str(version))
+        if reset and reset != applied_reset:
+            state.set(APPLIED_RESET_KEY, reset)
+    except Exception:
+        pass
+    return zeradas
 
 
 def cached_config(state) -> dict[str, Any]:
@@ -454,6 +507,8 @@ def refresh_config(state, lojinha, now: float | None = None,
         fetched_at = 0
     refresh = current["timings"]["config_refresh_seconds"]
     if not force and fetched_at and now - fetched_at < refresh:
+        apply_pause_reset(state, current)
+        apply_pause_reset(state, current)
         write_gmail_signal_files(state, current)
         return current
     try:
@@ -461,10 +516,12 @@ def refresh_config(state, lojinha, now: float | None = None,
         cfg = validate_config(raw)
         state.set_json(CONFIG_KEY, cfg)
         state.set(CONFIG_AT_KEY, str(now))
+        apply_pause_reset(state, cfg)
         write_gmail_signal_files(state, cfg)
         return cfg
     except Exception:
         # Não grava carimbo em falha: próxima rodada tenta de novo,
         # mas a entrega segue com cache/padrão sem travar.
+        apply_pause_reset(state, current)
         write_gmail_signal_files(state, current)
         return current
